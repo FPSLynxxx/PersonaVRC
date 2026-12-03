@@ -58,8 +58,29 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         var enableIdleGate: Bool = true
         var enablePreviewImage: Bool = true
         var micSilent: Bool = true
+        var mouthGain: Float = 1.25
+        var recalibrateNeutralRequested: Bool = false
     }
     private let configLock = OSAllocatedUnfairLock(initialState: Config())
+
+    // Roll-leveled, IOD-normalized neutral mouth/brow baseline (zero-calibration + manual reset)
+    private struct FaceNeutralBaseline {
+        var calibrated: Bool = false
+        var sampleCount: Int = 0
+        var mouthWidthIOD: Float = 0.76
+        var mouthHalfLeftIOD: Float = 0.38
+        var mouthHalfRightIOD: Float = 0.38
+        var outerHeightIOD: Float = 0.24
+        var innerHeightIOD: Float = 0.02
+        var cornerLeftRelY: Float = 0.0
+        var cornerRightRelY: Float = 0.0
+        var upperLipToNoseIOD: Float = 0.48
+        var lowerLipToNoseIOD: Float = 0.72
+        var mouthCenterOffsetX: Float = 0.0
+        var browGapLeftIOD: Float = 0.30
+        var browGapRightIOD: Float = 0.30
+    }
+    private var faceBaseline = FaceNeutralBaseline()
 
     // Diagnostics & preview callback
     private let diagLock = OSAllocatedUnfairLock(initialState: CaptureDiagnostics())
@@ -167,6 +188,14 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
 
     public func setMicSilent(_ silent: Bool) {
         configLock.withLock { $0.micSilent = silent }
+    }
+
+    public func setMouthGain(_ gain: Float) {
+        configLock.withLock { $0.mouthGain = max(0.5, min(2.5, gain)) }
+    }
+
+    public func requestNeutralCalibration() {
+        configLock.withLock { $0.recalibrateNeutralRequested = true }
     }
 
     public func currentDiagnostics() -> CaptureDiagnostics {
@@ -363,7 +392,8 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             pixelBuffer: pixelBuffer,
             timestamp: now,
             frameIndex: frameCounter,
-            mirrorHorizontal: cfg.mirrorHorizontal
+            mirrorHorizontal: cfg.mirrorHorizontal,
+            mouthGain: cfg.mouthGain
         )
         obs.lumaDelta = lumaDelta
         obs.idleSkipped = false
@@ -442,7 +472,8 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         pixelBuffer: CVPixelBuffer,
         timestamp: TimeInterval,
         frameIndex: UInt64,
-        mirrorHorizontal: Bool
+        mirrorHorizontal: Bool,
+        mouthGain: Float
     ) -> Observation30Hz {
         var obs = Observation30Hz.empty
         obs.captureTimestamp = timestamp
@@ -450,7 +481,6 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
 
         let request = VNDetectFaceLandmarksRequest()
         request.revision = VNDetectFaceLandmarksRequestRevision3
-        // Keep Vision off GPU when possible so GPU stays free for compositor/PCVR
         request.usesCPUOnly = false
 
         let orientation: CGImagePropertyOrientation = mirrorHorizontal ? .upMirrored : .up
@@ -464,12 +494,65 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             return obs
         }
 
+        let needReset = configLock.withLock { cfg -> Bool in
+            if cfg.recalibrateNeutralRequested {
+                cfg.recalibrateNeutralRequested = false
+                return true
+            }
+            return false
+        }
+        if needReset {
+            faceBaseline = FaceNeutralBaseline()
+        }
+
         var flags: TrackingStatusFlags = [.faceValid]
 
-        // Vision coordinates are normalized [0, 1] inside face bounding box (origin bottom-left).
-        // When viewing wearer face-on (non-mirrored), wearer's anatomical RIGHT eye is on image LEFT.
-        // Because we pass `.upMirrored` when `mirrorHorizontal == true`, Vision's `leftEye` / `rightEye`
-        // corresponds cleanly to anatomical polarity (adjustable via the Mirror toggle in UI!).
+        // Convert Vision face-box normalized landmarks into aspect-true image-pixel coordinates
+        // and un-roll around the eye midpoint using eye-to-eye angle (eliminates tilt unevenness!).
+        let imgW = CGFloat(CVPixelBufferGetWidth(pixelBuffer))
+        let imgH = CGFloat(CVPixelBufferGetHeight(pixelBuffer))
+        let bb = face.boundingBox
+
+        func toImage(_ pts: [CGPoint]?) -> [CGPoint] {
+            guard let pts else { return [] }
+            return pts.map { p in
+                CGPoint(
+                    x: (bb.origin.x + p.x * bb.size.width) * imgW,
+                    y: (bb.origin.y + p.y * bb.size.height) * imgH
+                )
+            }
+        }
+
+        let rawREye = toImage(lm.rightEye?.normalizedPoints)
+        let rawLEye = toImage(lm.leftEye?.normalizedPoints)
+        let eyeCenterR = Self.centroid(rawREye)
+        let eyeCenterL = Self.centroid(rawLEye)
+
+        // Rigid anatomical scale ruler: Inter-Ocular Distance (IOD) in pixels.
+        // Always order leftMost -> rightMost in image X so rollAngle stays near 0° (never ±180°!).
+        let leftMostEye = eyeCenterL.x <= eyeCenterR.x ? eyeCenterL : eyeCenterR
+        let rightMostEye = eyeCenterL.x <= eyeCenterR.x ? eyeCenterR : eyeCenterL
+        let dxEye = rightMostEye.x - leftMostEye.x
+        let dyEye = rightMostEye.y - leftMostEye.y
+        let iod = max(20.0, Float(hypot(dxEye, dyEye)))
+        let rollAngle = atan2(dyEye, dxEye) // Rotate by -rollAngle to level eyes horizontally with +Y UP
+        let eyeMid = CGPoint(x: (leftMostEye.x + rightMostEye.x) * 0.5, y: (leftMostEye.y + rightMostEye.y) * 0.5)
+        let cosR = cos(-rollAngle)
+        let sinR = sin(-rollAngle)
+
+        func unroll(_ pts: [CGPoint]) -> [CGPoint] {
+            pts.map { p in
+                let tx = p.x - eyeMid.x
+                let ty = p.y - eyeMid.y
+                return CGPoint(
+                    x: (tx * cosR - ty * sinR) / CGFloat(iod),
+                    y: (tx * sinR + ty * cosR) / CGFloat(iod)
+                )
+            }
+        }
+
+        // Vision coordinates have +Y upward, +X right. After unrolling around eyeMid in IOD units:
+        //   rightEye sits near (-0.5, 0), leftEye sits near (+0.5, 0), nose ~ (0, -0.45), mouth ~ (0, -1.05).
         let rightEyeMetrics = analyzeEye(contour: lm.rightEye, pupil: lm.rightPupil)
         let leftEyeMetrics = analyzeEye(contour: lm.leftEye, pupil: lm.leftPupil)
 
@@ -482,7 +565,6 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         obs.yawLeftDeg = leftEyeMetrics.yawDeg
         obs.pitchLeftDeg = leftEyeMetrics.pitchDeg
 
-        // Estimate heteroscedastic motion-blur variance proxy from inter-frame angular jump
         let curR = SIMD2<Float>(obs.yawRightDeg, obs.pitchRightDeg)
         let curL = SIMD2<Float>(obs.yawLeftDeg, obs.pitchLeftDeg)
         let jumpR = simd_length(curR - prevGazeRight)
@@ -494,38 +576,43 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             max(0.15, (jumpL * jumpL) * 0.04)
         )
 
-        // Blink onset probability & raw EyeClosed from Eye Aspect Ratio (EAR)
         obs.rawEyeClosedRight = rightEyeMetrics.eyeClosed
         obs.rawEyeClosedLeft = leftEyeMetrics.eyeClosed
         obs.blinkProbRight = rightEyeMetrics.blinkProb
         obs.blinkProbLeft = leftEyeMetrics.blinkProb
 
-        // Upper face: Brows & EyeWide / EyeSquint
         var ue = Array(repeating: Float(0), count: UEKey.payloadCount)
         ue[UEKey.eyeWideRight.rawValue] = rightEyeMetrics.eyeWide
         ue[UEKey.eyeWideLeft.rawValue] = leftEyeMetrics.eyeWide
         ue[UEKey.eyeSquintRight.rawValue] = rightEyeMetrics.eyeSquint
         ue[UEKey.eyeSquintLeft.rawValue] = leftEyeMetrics.eyeSquint
 
-        if let rBrow = lm.rightEyebrow?.normalizedPoints, let rEye = lm.rightEye?.normalizedPoints {
-            let (innerUp, outerUp, lower) = analyzeBrow(brow: rBrow, eye: rEye, isRightSide: true)
-            ue[UEKey.browInnerUpRight.rawValue] = innerUp
-            ue[UEKey.browOuterUpRight.rawValue] = outerUp
-            ue[UEKey.browLowererRight.rawValue] = lower
-        }
-        if let lBrow = lm.leftEyebrow?.normalizedPoints, let lEye = lm.leftEye?.normalizedPoints {
-            let (innerUp, outerUp, lower) = analyzeBrow(brow: lBrow, eye: lEye, isRightSide: false)
-            ue[UEKey.browInnerUpLeft.rawValue] = innerUp
-            ue[UEKey.browOuterUpLeft.rawValue] = outerUp
-            ue[UEKey.browLowererLeft.rawValue] = lower
-        }
+        // Roll-leveled, IOD-normalized eyebrows
+        let rEyeU = unroll(rawREye)
+        let lEyeU = unroll(rawLEye)
+        let rBrowU = unroll(toImage(lm.rightEyebrow?.normalizedPoints))
+        let lBrowU = unroll(toImage(lm.leftEyebrow?.normalizedPoints))
+        let noseU = unroll(toImage(lm.nose?.normalizedPoints))
+        let outerLipsU = unroll(toImage(lm.outerLips?.normalizedPoints))
+        let innerLipsU = unroll(toImage(lm.innerLips?.normalizedPoints))
 
-        // Lower face: Jaw, Smile, Frown, Pucker, Funnel, MouthClosed
-        if let outerLips = lm.outerLips?.normalizedPoints, let innerLips = lm.innerLips?.normalizedPoints {
-            analyzeMouth(outer: outerLips, inner: innerLips, into: &ue)
-        }
+        analyzeBrowsIOD(
+            rBrow: rBrowU,
+            lBrow: lBrowU,
+            rEye: rEyeU,
+            lEye: lEyeU,
+            into: &ue
+        )
 
-        // Populate both directUEOverrides and 64-basis vector
+        // Roll-leveled, IOD-normalized, auto-neutral-calibrated lower face & mouth
+        analyzeMouthIOD(
+            outer: outerLipsU,
+            inner: innerLipsU,
+            nose: noseU,
+            gain: mouthGain,
+            into: &ue
+        )
+
         obs.directUEOverrides = ue
         var basis = Array(repeating: Float(0), count: BasisProjection.basisCount)
         for (idx, keys) in BasisProjection.targets.enumerated() {
@@ -587,82 +674,191 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         )
     }
 
-    private func analyzeBrow(
-        brow: [CGPoint],
-        eye: [CGPoint],
-        isRightSide: Bool
-    ) -> (innerUp: Float, outerUp: Float, lowerer: Float) {
-        guard !brow.isEmpty, !eye.isEmpty else { return (0, 0, 0) }
-        let eyeCenterY = eye.reduce(CGFloat(0)) { $0 + $1.y } / CGFloat(eye.count)
-        let sortedBrow = brow.sorted { $0.x < $1.x }
-        let leftEndY = sortedBrow.first!.y
-        let rightEndY = sortedBrow.last!.y
-        let midY = sortedBrow[sortedBrow.count / 2].y
+    private func analyzeBrowsIOD(
+        rBrow: [CGPoint],
+        lBrow: [CGPoint],
+        rEye: [CGPoint],
+        lEye: [CGPoint],
+        into ue: inout [Float]
+    ) {
+        guard !rBrow.isEmpty, !lBrow.isEmpty, !rEye.isEmpty, !lEye.isEmpty else { return }
+        let rEyeY = Float(Self.centroid(rEye).y)
+        let lEyeY = Float(Self.centroid(lEye).y)
 
-        // Inner brow is closer to nose bridge (x = 0.5)
-        let innerY = isRightSide ? rightEndY : leftEndY
-        let outerY = isRightSide ? leftEndY : rightEndY
+        let rSorted = rBrow.sorted { $0.x < $1.x }
+        let lSorted = lBrow.sorted { $0.x < $1.x }
 
-        let innerGap = Float(innerY - eyeCenterY)
-        let outerGap = Float(outerY - eyeCenterY)
-        let midGap = Float(midY - eyeCenterY)
+        // In unrolled IOD space, right eye/brow is near x = -0.5, left eye/brow is near x = +0.5
+        let rOuterY = Float(rSorted.first!.y)
+        let rInnerY = Float(rSorted.last!.y)
+        let rMidY = Float(rSorted[rSorted.count / 2].y)
 
-        let innerUp = clamp01((innerGap - 0.085) / 0.055)
-        let outerUp = clamp01((outerGap - 0.085) / 0.055)
-        let lowerer = clamp01((0.075 - midGap) / 0.035)
-        return (innerUp, outerUp, lowerer)
+        let lInnerY = Float(lSorted.first!.y)
+        let lOuterY = Float(lSorted.last!.y)
+        let lMidY = Float(lSorted[lSorted.count / 2].y)
+
+        let rGap = rMidY - rEyeY
+        let lGap = lMidY - lEyeY
+
+        if faceBaseline.sampleCount < 20 {
+            let a: Float = faceBaseline.sampleCount == 0 ? 1.0 : 0.15
+            faceBaseline.browGapRightIOD = faceBaseline.browGapRightIOD * (1 - a) + rGap * a
+            faceBaseline.browGapLeftIOD = faceBaseline.browGapLeftIOD * (1 - a) + lGap * a
+        }
+
+        let rBase = faceBaseline.browGapRightIOD
+        let lBase = faceBaseline.browGapLeftIOD
+
+        ue[UEKey.browInnerUpRight.rawValue] = clamp01(((rInnerY - rEyeY) - rBase - 0.015) / 0.12)
+        ue[UEKey.browOuterUpRight.rawValue] = clamp01(((rOuterY - rEyeY) - rBase - 0.015) / 0.12)
+        ue[UEKey.browLowererRight.rawValue] = clamp01((rBase - rGap - 0.012) / 0.09)
+
+        ue[UEKey.browInnerUpLeft.rawValue] = clamp01(((lInnerY - lEyeY) - lBase - 0.015) / 0.12)
+        ue[UEKey.browOuterUpLeft.rawValue] = clamp01(((lOuterY - lEyeY) - lBase - 0.015) / 0.12)
+        ue[UEKey.browLowererLeft.rawValue] = clamp01((lBase - lGap - 0.012) / 0.09)
     }
 
-    private func analyzeMouth(outer: [CGPoint], inner: [CGPoint], into ue: inout [Float]) {
+    /// Roll-corrected, IOD-normalized, auto-neutral-calibrated mouth & jaw extractor.
+    /// Fixes both asymmetry (via head-roll removal + per-side resting neutral) and weak gain
+    /// (via rigid IOD normalization immune to face-box stretching on JawOpen).
+    private func analyzeMouthIOD(
+        outer: [CGPoint],
+        inner: [CGPoint],
+        nose: [CGPoint],
+        gain: Float,
+        into ue: inout [Float]
+    ) {
         guard outer.count >= 6, inner.count >= 4 else { return }
 
-        var oMinX: CGFloat = 1, oMaxX: CGFloat = 0, oMinY: CGFloat = 1, oMaxY: CGFloat = 0
-        var leftCorner = outer[0], rightCorner = outer[0]
+        // Find exact anatomical corners in unrolled IOD coordinates (+X = wearer's left, -X = wearer's right)
+        var rightCorner = outer[0] // minimum X
+        var leftCorner = outer[0]  // maximum X
+        var oMinY: CGFloat = 10, oMaxY: CGFloat = -10
         for p in outer {
-            if p.x < oMinX { oMinX = p.x; leftCorner = p }
-            if p.x > oMaxX { oMaxX = p.x; rightCorner = p }
-            oMinY = min(oMinY, p.y); oMaxY = max(oMaxY, p.y)
+            if p.x < rightCorner.x { rightCorner = p }
+            if p.x > leftCorner.x { leftCorner = p }
+            oMinY = min(oMinY, p.y)
+            oMaxY = max(oMaxY, p.y)
         }
 
-        var iMinY: CGFloat = 1, iMaxY: CGFloat = 0
+        var iMinY: CGFloat = 10, iMaxY: CGFloat = -10
         for p in inner {
-            iMinY = min(iMinY, p.y); iMaxY = max(iMaxY, p.y)
+            iMinY = min(iMinY, p.y)
+            iMaxY = max(iMaxY, p.y)
         }
 
-        let mouthW = Float(max(0.01, oMaxX - oMinX))
-        let outerH = Float(max(0.001, oMaxY - oMinY))
+        // Nose anchor (stable upper-face reference)
+        let noseTipY: Float = nose.isEmpty ? -0.48 : Float(nose.min(by: { $0.y < $1.y })!.y)
+        let noseMidX: Float = nose.isEmpty ? 0.0 : Float(Self.centroid(nose).x)
+
+        let mouthW = Float(max(0.05, leftCorner.x - rightCorner.x))
+        let outerH = Float(max(0.02, oMaxY - oMinY))
         let innerH = Float(max(0.0, iMaxY - iMinY))
-        let centerY = (oMinY + oMaxY) * 0.5
+        let mouthCenterX = Float((rightCorner.x + leftCorner.x) * 0.5)
+        let mouthMidY = Float((oMinY + oMaxY) * 0.5)
 
-        // Jaw open from inner mouth aperture
-        let jawOpen = clamp01((innerH - 0.014) / 0.13)
-        let mouthClosed = clamp01((0.022 - innerH) / 0.020) * (jawOpen < 0.08 ? 0.25 : 0.0)
+        // Per-side horizontal reach from nose midline (stable symmetric reference even if jaw shifts)
+        let halfRightW = max(0.02, noseMidX - Float(rightCorner.x))
+        let halfLeftW = max(0.02, Float(leftCorner.x) - noseMidX)
 
-        // Smile / frown from corner height relative to mouth vertical center + width
-        let leftLift = Float(leftCorner.y - centerY)
-        let rightLift = Float(rightCorner.y - centerY)
-        let widthSmile = clamp01((mouthW - 0.30) / 0.12)
+        // Corner vertical position relative to mouth midline (+Y is UP!)
+        let rightCornerRelY = Float(rightCorner.y) - mouthMidY
+        let leftCornerRelY = Float(leftCorner.y) - mouthMidY
 
-        let smileR = clamp01(widthSmile * 0.5 + clamp01(rightLift / 0.038) * 0.7)
-        let smileL = clamp01(widthSmile * 0.5 + clamp01(leftLift / 0.038) * 0.7)
-        let frownR = clamp01((-rightLift - 0.008) / 0.032)
-        let frownL = clamp01((-leftLift - 0.008) / 0.032)
+        let upperLipDistFromNose = max(0.05, noseTipY - Float(oMaxY))
+        let lowerLipDistFromNose = max(0.05, noseTipY - Float(oMinY))
 
-        // Pucker & Funnel from narrow width + round lip height
-        let narrow = clamp01((0.26 - mouthW) / 0.09)
-        let pucker = clamp01(narrow * (1.0 - jawOpen * 0.7))
-        let funnel = clamp01(narrow * clamp01((outerH - 0.07) / 0.08) * clamp01(jawOpen * 2.2))
+        // Auto-calibrate resting neutral baseline on the first 20 calm frames (or after manual Calibrate Neutral)
+        let looksCalm = innerH < 0.09
+        if faceBaseline.sampleCount < 20 && (faceBaseline.sampleCount == 0 || looksCalm) {
+            let a: Float = faceBaseline.sampleCount == 0 ? 1.0 : 0.18
+            faceBaseline.mouthWidthIOD = faceBaseline.mouthWidthIOD * (1 - a) + mouthW * a
+            faceBaseline.mouthHalfRightIOD = faceBaseline.mouthHalfRightIOD * (1 - a) + halfRightW * a
+            faceBaseline.mouthHalfLeftIOD = faceBaseline.mouthHalfLeftIOD * (1 - a) + halfLeftW * a
+            faceBaseline.outerHeightIOD = faceBaseline.outerHeightIOD * (1 - a) + outerH * a
+            faceBaseline.innerHeightIOD = faceBaseline.innerHeightIOD * (1 - a) + innerH * a
+            faceBaseline.cornerRightRelY = faceBaseline.cornerRightRelY * (1 - a) + rightCornerRelY * a
+            faceBaseline.cornerLeftRelY = faceBaseline.cornerLeftRelY * (1 - a) + leftCornerRelY * a
+            faceBaseline.upperLipToNoseIOD = faceBaseline.upperLipToNoseIOD * (1 - a) + upperLipDistFromNose * a
+            faceBaseline.lowerLipToNoseIOD = faceBaseline.lowerLipToNoseIOD * (1 - a) + lowerLipDistFromNose * a
+            faceBaseline.mouthCenterOffsetX = faceBaseline.mouthCenterOffsetX * (1 - a) + (mouthCenterX - noseMidX) * a
+            faceBaseline.sampleCount += 1
+            if faceBaseline.sampleCount >= 8 {
+                faceBaseline.calibrated = true
+            }
+        }
 
-        // Cheek squint softly coupled with broad smiles
-        let cheekSquintR = clamp01(smileR * 0.65)
-        let cheekSquintL = clamp01(smileL * 0.65)
+        let b = faceBaseline
+
+        // 1. JawOpen: inner aperture delta + outer height stretch in rigid IOD units (strong, full 0..1 range!)
+        let innerDelta = max(0.0, innerH - max(0.025, b.innerHeightIOD + 0.015))
+        let outerStretch = max(0.0, outerH - b.outerHeightIOD - 0.025)
+        let jawOpen = clamp01(((innerDelta / 0.28) * 0.80 + (outerStretch / 0.34) * 0.40) * gain)
+
+        // 2. JawLeft / JawRight: horizontal shift of mouth center relative to neutral nose midline
+        let jawShiftX = (mouthCenterX - noseMidX) - b.mouthCenterOffsetX
+        let jawLeft = clamp01(((jawShiftX - 0.030) / 0.13) * gain)
+        let jawRight = clamp01(((-jawShiftX - 0.030) / 0.13) * gain)
+
+        // 3. Smile (MouthCornerPull R/L): combine per-side width expansion + roll-corrected upward corner lift
+        //    with gentle symmetric blend so broad smiles look even while preserving real unilateral smirks.
+        let totalWidthGain = max(0.0, (mouthW - b.mouthWidthIOD) / max(0.15, b.mouthWidthIOD))
+        let rightWidthGain = max(0.0, (halfRightW - b.mouthHalfRightIOD) / max(0.08, b.mouthHalfRightIOD))
+        let leftWidthGain = max(0.0, (halfLeftW - b.mouthHalfLeftIOD) / max(0.08, b.mouthHalfLeftIOD))
+
+        let rightLift = max(0.0, rightCornerRelY - b.cornerRightRelY - 0.008)
+        let leftLift = max(0.0, leftCornerRelY - b.cornerLeftRelY - 0.008)
+
+        let rawSmileR = clamp01(((rightWidthGain * 3.4) + (totalWidthGain * 1.4) + (rightLift * 8.5)) * gain)
+        let rawSmileL = clamp01(((leftWidthGain * 3.4) + (totalWidthGain * 1.4) + (leftLift * 8.5)) * gain)
+        // Stabilize mild 2D landmark noise between sides when both sides are smiling together
+        let avgSmile = 0.5 * (rawSmileR + rawSmileL)
+        let smileR = (rawSmileR > 0.12 && rawSmileL > 0.12) ? (rawSmileR * 0.65 + avgSmile * 0.35) : rawSmileR
+        let smileL = (rawSmileR > 0.12 && rawSmileL > 0.12) ? (rawSmileL * 0.65 + avgSmile * 0.35) : rawSmileL
+
+        // 4. Frown (MouthFrown R/L): downward corner drop relative to neutral, suppressed during wide jaw-open speech
+        let frownGate: Float = jawOpen > 0.45 ? max(0.0, 1.0 - (jawOpen - 0.45) * 2.5) : 1.0
+        let rightDrop = max(0.0, b.cornerRightRelY - rightCornerRelY - 0.014)
+        let leftDrop = max(0.0, b.cornerLeftRelY - leftCornerRelY - 0.014)
+        let frownR = clamp01((rightDrop * 10.0) * gain * frownGate * (1.0 - smileR * 0.8))
+        let frownL = clamp01((leftDrop * 10.0) * gain * frownGate * (1.0 - smileL * 0.8))
+
+        // 5. LipPucker (narrowed mouth with closed/nearly-closed lips) & LipFunnel (O-shape while speaking/open)
+        let widthNarrow = max(0.0, (b.mouthWidthIOD - mouthW) / max(0.15, b.mouthWidthIOD))
+        let aspectRatio = outerH / max(0.10, mouthW)
+        let baseAspect = b.outerHeightIOD / max(0.10, b.mouthWidthIOD)
+        let aspectGain = max(0.0, aspectRatio - baseAspect - 0.06)
+
+        let pucker = clamp01(((widthNarrow * 4.2) + (aspectGain * 0.9)) * gain * max(0.0, 1.0 - jawOpen * 1.15))
+        let funnel = clamp01(((widthNarrow * 2.6) + (aspectGain * 1.8)) * gain * clamp01((jawOpen - 0.08) * 3.0))
+
+        // 6. MouthPress & MouthClosed: lips compressed thinner than neutral while aperture is closed
+        let lipCompress = max(0.0, (b.outerHeightIOD - outerH - 0.018) / max(0.08, b.outerHeightIOD))
+        let mouthPress = clamp01((lipCompress * 3.8) * gain * (1.0 - jawOpen * 2.0))
+        let mouthClosed = clamp01(mouthPress * 0.85)
+
+        // 7. Upper lip raise & lower lip drop relative to neutral nose anchor
+        let upperUp = clamp01(((b.upperLipToNoseIOD - upperLipDistFromNose - 0.015) / 0.085) * gain)
+        let lowerDown = clamp01(((lowerLipDistFromNose - b.lowerLipToNoseIOD - 0.025) / 0.24) * gain)
+
+        // 8. MouthStretch (wide open horizontal stretch) & CheekSquint (coupled with strong smiles)
+        let stretchR = clamp01(((rightWidthGain * 2.6) * clamp01(jawOpen * 1.8 + 0.25)) * gain)
+        let stretchL = clamp01(((leftWidthGain * 2.6) * clamp01(jawOpen * 1.8 + 0.25)) * gain)
+        let cheekSquintR = clamp01(smileR * 0.72)
+        let cheekSquintL = clamp01(smileL * 0.72)
 
         ue[UEKey.jawOpen.rawValue] = jawOpen
+        ue[UEKey.jawLeft.rawValue] = jawLeft
+        ue[UEKey.jawRight.rawValue] = jawRight
         ue[UEKey.mouthClosed.rawValue] = mouthClosed
+        ue[UEKey.mouthPressRight.rawValue] = mouthPress
+        ue[UEKey.mouthPressLeft.rawValue] = mouthPress
         ue[UEKey.mouthCornerPullRight.rawValue] = smileR
         ue[UEKey.mouthCornerPullLeft.rawValue] = smileL
         ue[UEKey.mouthFrownRight.rawValue] = frownR
         ue[UEKey.mouthFrownLeft.rawValue] = frownL
+        ue[UEKey.mouthStretchRight.rawValue] = stretchR
+        ue[UEKey.mouthStretchLeft.rawValue] = stretchL
         ue[UEKey.lipPuckerUpperRight.rawValue] = pucker
         ue[UEKey.lipPuckerUpperLeft.rawValue] = pucker
         ue[UEKey.lipPuckerLowerRight.rawValue] = pucker
@@ -671,12 +867,26 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         ue[UEKey.lipFunnelUpperLeft.rawValue] = funnel
         ue[UEKey.lipFunnelLowerRight.rawValue] = funnel
         ue[UEKey.lipFunnelLowerLeft.rawValue] = funnel
+        ue[UEKey.mouthUpperUpRight.rawValue] = clamp01(upperUp + smileR * 0.22)
+        ue[UEKey.mouthUpperUpLeft.rawValue] = clamp01(upperUp + smileL * 0.22)
+        ue[UEKey.mouthLowerDownRight.rawValue] = clamp01(lowerDown * 0.85 + jawOpen * 0.25)
+        ue[UEKey.mouthLowerDownLeft.rawValue] = clamp01(lowerDown * 0.85 + jawOpen * 0.25)
         ue[UEKey.cheekSquintRight.rawValue] = cheekSquintR
         ue[UEKey.cheekSquintLeft.rawValue] = cheekSquintL
-        ue[UEKey.mouthUpperUpRight.rawValue] = clamp01(jawOpen * 0.35 + smileR * 0.25)
-        ue[UEKey.mouthUpperUpLeft.rawValue] = clamp01(jawOpen * 0.35 + smileL * 0.25)
-        ue[UEKey.mouthLowerDownRight.rawValue] = clamp01(jawOpen * 0.55)
-        ue[UEKey.mouthLowerDownLeft.rawValue] = clamp01(jawOpen * 0.55)
+        ue[UEKey.mouthDimpleRight.rawValue] = clamp01(smileR * 0.35 + mouthPress * 0.25)
+        ue[UEKey.mouthDimpleLeft.rawValue] = clamp01(smileL * 0.35 + mouthPress * 0.25)
+    }
+
+    private static func centroid(_ pts: [CGPoint]) -> CGPoint {
+        guard !pts.isEmpty else { return .zero }
+        var sx: CGFloat = 0
+        var sy: CGFloat = 0
+        for p in pts {
+            sx += p.x
+            sy += p.y
+        }
+        let inv = 1.0 / CGFloat(pts.count)
+        return CGPoint(x: sx * inv, y: sy * inv)
     }
 
     // MARK: - Helpers

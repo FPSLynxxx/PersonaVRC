@@ -470,10 +470,22 @@ public struct DashboardView: View {
                 .hoverEffect(.highlight)
 
                 Button {
+                    coordinator.calibrateNeutralFace()
+                } label: {
+                    Label("Calibrate Neutral", systemImage: "face.dashed")
+                        .frame(minWidth: 180, minHeight: 48)
+                }
+                .buttonStyle(.bordered)
+                .tint(Color.mint)
+                .buttonBorderShape(.capsule)
+                .contentShape(Capsule())
+                .hoverEffect(.highlight)
+
+                Button {
                     coordinator.triggerManualBlinkTest()
                 } label: {
-                    Label("Test BlinkLatch", systemImage: "eye.slash")
-                        .frame(minWidth: 165, minHeight: 48)
+                    Label("Test Blink", systemImage: "eye.slash")
+                        .frame(minWidth: 135, minHeight: 48)
                 }
                 .buttonStyle(.bordered)
                 .buttonBorderShape(.capsule)
@@ -503,14 +515,14 @@ public struct DashboardView: View {
                 .hoverEffect(.highlight)
             }
 
-            HStack(spacing: 18) {
+            HStack(spacing: 14) {
                 togglePill("Mirror Flip", isOn: $coordinator.mirrorHorizontal) {
                     coordinator.applyCaptureSettings()
                 }
-                togglePill("ANE Benchmark", isOn: $coordinator.runANEBenchmark) {
+                togglePill("ANE Bench", isOn: $coordinator.runANEBenchmark) {
                     coordinator.applyCaptureSettings()
                 }
-                togglePill("Luma Idle Gate", isOn: $coordinator.idleGateEnabled) {
+                togglePill("Idle Gate", isOn: $coordinator.idleGateEnabled) {
                     coordinator.applyCaptureSettings()
                 }
                 togglePill("BlinkLatch", isOn: $coordinator.blinkLatchEnabled) {
@@ -519,9 +531,29 @@ public struct DashboardView: View {
                 togglePill("VOR Lock", isOn: $coordinator.vorLockEnabled) {
                     coordinator.applySynthSettings()
                 }
-                togglePill("Mic Plosives", isOn: $coordinator.micPlosiveEnabled) {
+                togglePill("Mic Plosive", isOn: $coordinator.micPlosiveEnabled) {
                     coordinator.toggleMicPlosive(coordinator.micPlosiveEnabled)
                 }
+                Button {
+                    if coordinator.mouthGain < 1.1 {
+                        coordinator.mouthGain = 1.25
+                    } else if coordinator.mouthGain < 1.45 {
+                        coordinator.mouthGain = 1.60
+                    } else {
+                        coordinator.mouthGain = 1.00
+                    }
+                    coordinator.applyCaptureSettings()
+                } label: {
+                    Text(String(format: "Mouth %.2fx", coordinator.mouthGain))
+                        .font(.caption.bold().monospacedDigit())
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .tint(Color.cyan)
+                .buttonBorderShape(.capsule)
+                .contentShape(Capsule())
+                .hoverEffect(.highlight)
             }
 
             Text("Local LAN only: Persona frames stay in volatile on-device memory and are never recorded or uploaded.")

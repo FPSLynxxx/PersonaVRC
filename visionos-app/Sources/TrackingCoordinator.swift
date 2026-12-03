@@ -319,6 +319,7 @@ public final class TrackingCoordinator: ObservableObject {
     @Published public var vorLockEnabled: Bool = true
     @Published public var blinkLatchEnabled: Bool = true
     @Published public var micPlosiveEnabled: Bool = false
+    @Published public var mouthGain: Float = 1.25
     @Published public var immersiveProbeOpen: Bool = false
 
     @Published public var telemetry = UITelemetrySnapshot()
@@ -380,6 +381,11 @@ public final class TrackingCoordinator: ObservableObject {
         runtime.captureEngine.setMirrorHorizontal(mirrorHorizontal)
         runtime.captureEngine.setRunANEBenchmark(runANEBenchmark)
         runtime.captureEngine.setEnableIdleGate(idleGateEnabled)
+        runtime.captureEngine.setMouthGain(mouthGain)
+    }
+
+    public func calibrateNeutralFace() {
+        runtime.captureEngine.requestNeutralCalibration()
     }
 
     public func applySynthSettings() {
