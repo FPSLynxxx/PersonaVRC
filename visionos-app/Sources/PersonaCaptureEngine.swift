@@ -138,6 +138,51 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
     private var prevBrowLowerR: Float = 0
     private var prevBrowLowerL: Float = 0
 
+    // 3-frame spike-rejecting median filters for raw 30 Hz Vision landmarks (erases 1-frame Vision jitter!)
+    private struct Median3 {
+        var a: Float = 0
+        var b: Float = 0
+        var c: Float = 0
+        var count: Int = 0
+
+        mutating func reset() { count = 0 }
+
+        @inline(__always)
+        mutating func filter(_ x: Float) -> Float {
+            if count == 0 {
+                a = x; b = x; c = x; count = 1
+                return x
+            } else if count == 1 {
+                b = x; c = x; count = 2
+                return 0.5 * (a + b)
+            }
+            a = b; b = c; c = x
+            if (a <= b && b <= c) || (c <= b && b <= a) { return b }
+            if (b <= a && a <= c) || (c <= a && a <= b) { return a }
+            return c
+        }
+    }
+
+    private struct LandmarkMedianBank {
+        var pupilXR = Median3(), pupilYR = Median3()
+        var pupilXL = Median3(), pupilYL = Median3()
+        var mouthW = Median3(), halfR = Median3(), halfL = Median3()
+        var outerH = Median3(), innerH = Median3()
+        var cornerR = Median3(), cornerL = Median3()
+        var upperDist = Median3(), lowerDist = Median3()
+        var noseMidX = Median3(), mouthOffsetX = Median3()
+        var upperBand = Median3(), lowerBand = Median3()
+        var cheekR = Median3(), cheekL = Median3()
+        var rBrowIn = Median3(), rBrowOut = Median3(), rBrowMid = Median3()
+        var lBrowIn = Median3(), lBrowOut = Median3(), lBrowMid = Median3()
+        var tonguePink = Median3()
+
+        mutating func reset() {
+            self = LandmarkMedianBank()
+        }
+    }
+    private var medianBank = LandmarkMedianBank()
+
     // Callback fired on perception queue when a guided wizard step finishes its 18-frame capture burst
     public var onCalibrationStepCompleted: ((CalibrationStep) -> Void)?
 
@@ -334,6 +379,7 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
                 self.session.stopRunning()
             }
             self.aneTracker.resetState()
+            self.medianBank.reset()
             self.diagLock.withLock { $0.isRunning = false; $0.captureFPS = 0 }
         }
     }
@@ -677,10 +723,12 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
 
         // Analyze eyes with per-eye [closedEAR, openEAR], per-eye neutral pupil X/Y,
         // per-eye 4-direction extreme gaze multipliers + Up/Down->X & L/R->Y cross-axis decoupling +
-        // center fixation micro-deadzone + Duchenne/brow/down-gaze EAR decoupling!
+        // 3-frame spike-rejecting median filter + center fixation micro-deadzone + EAR decoupling!
         var rightEyeMetrics = analyzeEyeIOD(
             contour: rEyeU,
             pupil: rPupilU,
+            pupilXFilter: &medianBank.pupilXR,
+            pupilYFilter: &medianBank.pupilYR,
             openEAR: profile.openEARRight,
             closedEAR: profile.closedEARRight,
             basePupilRelX: profile.pupilRelXRight,
@@ -703,6 +751,8 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         var leftEyeMetrics = analyzeEyeIOD(
             contour: lEyeU,
             pupil: lPupilU,
+            pupilXFilter: &medianBank.pupilXL,
+            pupilYFilter: &medianBank.pupilYL,
             openEAR: profile.openEARLeft,
             closedEAR: profile.closedEARLeft,
             basePupilRelX: profile.pupilRelXLeft,
@@ -723,8 +773,8 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             eyeGain: eyeGain
         )
 
-        // Measure raw mouth/brow/cheek/lip features for both live inference AND guided calibration wizard
-        let rawFeatures = measureFaceFeatures(
+        // Measure raw mouth/brow/cheek/lip features and run 3-frame spike-rejecting median filter!
+        var rawFeatures = measureFaceFeatures(
             outer: outerLipsU,
             inner: innerLipsU,
             nose: noseU,
@@ -734,14 +784,40 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             rEye: rEyeU,
             lEye: lEyeU
         )
+        if rawFeatures.validMouth {
+            rawFeatures.mouthW = medianBank.mouthW.filter(rawFeatures.mouthW)
+            rawFeatures.halfRightW = medianBank.halfR.filter(rawFeatures.halfRightW)
+            rawFeatures.halfLeftW = medianBank.halfL.filter(rawFeatures.halfLeftW)
+            rawFeatures.outerH = medianBank.outerH.filter(rawFeatures.outerH)
+            rawFeatures.innerH = medianBank.innerH.filter(rawFeatures.innerH)
+            rawFeatures.rightCornerRelY = medianBank.cornerR.filter(rawFeatures.rightCornerRelY)
+            rawFeatures.leftCornerRelY = medianBank.cornerL.filter(rawFeatures.leftCornerRelY)
+            rawFeatures.upperLipDistFromNose = medianBank.upperDist.filter(rawFeatures.upperLipDistFromNose)
+            rawFeatures.lowerLipDistFromNose = medianBank.lowerDist.filter(rawFeatures.lowerLipDistFromNose)
+            rawFeatures.noseMidX = medianBank.noseMidX.filter(rawFeatures.noseMidX)
+            rawFeatures.mouthCenterOffsetX = medianBank.mouthOffsetX.filter(rawFeatures.mouthCenterOffsetX)
+            rawFeatures.upperLipBand = medianBank.upperBand.filter(rawFeatures.upperLipBand)
+            rawFeatures.lowerLipBand = medianBank.lowerBand.filter(rawFeatures.lowerLipBand)
+            rawFeatures.cheekHalfRightIOD = medianBank.cheekR.filter(rawFeatures.cheekHalfRightIOD)
+            rawFeatures.cheekHalfLeftIOD = medianBank.cheekL.filter(rawFeatures.cheekHalfLeftIOD)
+        }
+        if rawFeatures.validBrows {
+            rawFeatures.rBrowInnerGap = medianBank.rBrowIn.filter(rawFeatures.rBrowInnerGap)
+            rawFeatures.rBrowOuterGap = medianBank.rBrowOut.filter(rawFeatures.rBrowOuterGap)
+            rawFeatures.rBrowMidGap = medianBank.rBrowMid.filter(rawFeatures.rBrowMidGap)
+            rawFeatures.lBrowInnerGap = medianBank.lBrowIn.filter(rawFeatures.lBrowInnerGap)
+            rawFeatures.lBrowOuterGap = medianBank.lBrowOut.filter(rawFeatures.lBrowOuterGap)
+            rawFeatures.lBrowMidGap = medianBank.lBrowMid.filter(rawFeatures.lBrowMidGap)
+        }
 
         // Measure live Persona tongue chroma ratio + buccal cheek luminance shading ratio!
-        let tongueProbe = probeOralCavityTongue(
+        var tongueProbe = probeOralCavityTongue(
             pixelBuffer: pixelBuffer,
             outerLipsImg: rawOuterLips,
             innerLipsImg: rawInnerLips,
             mirrorHorizontal: mirrorHorizontal
         )
+        tongueProbe.pinkRatio = medianBank.tonguePink.filter(tongueProbe.pinkRatio)
         let cheekShade = probeCheekShading(
             pixelBuffer: pixelBuffer,
             outerLipsImg: rawOuterLips,
@@ -950,6 +1026,8 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
     private func analyzeEyeIOD(
         contour: [CGPoint],
         pupil: [CGPoint],
+        pupilXFilter: inout Median3,
+        pupilYFilter: inout Median3,
         openEAR: Float,
         closedEAR: Float,
         basePupilRelX: Float,
@@ -990,8 +1068,8 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             let rightCorner = contour.max(by: { $0.x < $1.x })!
             let cornerMidY = Float(leftCorner.y + rightCorner.y) * 0.5
 
-            rawPupilRelX = (Float(p.x) - cx) / (width * 0.42)
-            rawPupilRelY = (Float(p.y) - cornerMidY) / (width * 0.30)
+            rawPupilRelX = pupilXFilter.filter((Float(p.x) - cx) / (width * 0.42))
+            rawPupilRelY = pupilYFilter.filter((Float(p.y) - cornerMidY) / (width * 0.30))
 
             let centeredX = rawPupilRelX - basePupilRelX
             let centeredY = rawPupilRelY - basePupilRelY
@@ -1000,7 +1078,7 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             // Per-Eye 4-Direction Extreme Calibration Multiplier + Cross-Axis Decoupling:
             // 1. Estimate raw axis fractions using this eye's personal calibrated extremes.
             // 2. Subtract calibrated Up/Down -> X inward convergence drift & L/R -> Y contour tilt drift.
-            // 3. Apply a soft ~1.2 deg center eye-contact micro-deadzone and multiply to full +/-32° / +/-28°.
+            // 3. Apply a soft ~1.8 deg center eye-contact micro-deadzone and multiply to full +/-32° / +/-28°.
             let defaultXSpan: Float = gazeCalibrated ? 0.55 : 0.85
             let defaultYSpan: Float = gazeCalibrated ? 0.42 : 0.65
             let rDelta: Float = abs(calRightDX) >= 0.08 ? calRightDX : defaultXSpan
@@ -1032,8 +1110,8 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
                 ? min(1.0, abs(decoupledY) / max(0.06, abs(uDelta)))
                 : -min(1.0, abs(decoupledY) / max(0.06, abs(dDelta)))
 
-            let normYaw = Self.applySoftSignedDeadzone(rawNormYaw, deadzone: 0.035)
-            let normPitch = Self.applySoftSignedDeadzone(rawNormPitch, deadzone: 0.035)
+            let normYaw = Self.applySoftSignedDeadzone(rawNormYaw, deadzone: 0.055)
+            let normPitch = Self.applySoftSignedDeadzone(rawNormPitch, deadzone: 0.055)
 
             let maxYawTarget: Float = gazeCalibrated ? 32.0 : 28.0
             let maxPitchTarget: Float = gazeCalibrated ? 28.0 : 24.0
@@ -1907,9 +1985,9 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         return v >= 0 ? scaled : -scaled
     }
 
-    /// Toe-deadzone + smooth gamma curve: removes resting micro-twitches while giving crisp mid-range punch.
+    /// Anti-jitter toe-deadzone + silky slightly-convex curve (zero micro-twitch amplification near rest!).
     @inline(__always)
-    private static func shapeResponse(_ v: Float, toe: Float = 0.05, gamma: Float = 0.85) -> Float {
+    private static func shapeResponse(_ v: Float, toe: Float = 0.075, gamma: Float = 1.12) -> Float {
         if v <= toe { return 0 }
         let scaled = min(1.0, (v - toe) / max(0.01, 1.0 - toe))
         return pow(scaled, gamma)

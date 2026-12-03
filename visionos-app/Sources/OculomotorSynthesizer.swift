@@ -61,12 +61,12 @@ public struct AsymmetricOneEuroFilter: Sendable {
     public var deadzone: Float
 
     public init(
-        attackMinCutoff: Float = 3.5,
-        attackBeta: Float = 0.8,
-        releaseMinCutoff: Float = 1.9,
-        releaseBeta: Float = 0.38,
+        attackMinCutoff: Float = 1.5,
+        attackBeta: Float = 0.18,
+        releaseMinCutoff: Float = 1.0,
+        releaseBeta: Float = 0.11,
         dCutoff: Float = 1.0,
-        deadzone: Float = 0.02
+        deadzone: Float = 0.028
     ) {
         self.attackMinCutoff = attackMinCutoff
         self.attackBeta = attackBeta
@@ -177,6 +177,7 @@ public final class OculomotorSynthesizer {
     public var blinkLatchEnabled: Bool = true
     public var micPlosiveEnabled: Bool = true
     public var perEyeGazeEnabled: Bool = true
+    public var smoothingLevel: SmoothingLevel = .medium
     public var maxGazeDegrees: Float = 32.0
 
     // 3-frame camera history for 1-frame BlinkLatch rollback
@@ -229,11 +230,14 @@ public final class OculomotorSynthesizer {
     private var accumulatedVORYawDeg: Float = 0
     private var accumulatedVORPitchDeg: Float = 0
 
-    // Asymmetric One-Euro filters for all 102 UE keys
+    // Asymmetric One-Euro filters for all 102 UE keys + 30->90 Hz linear target interpolation
     private var faceFilters: [AsymmetricOneEuroFilter] = Array(
         repeating: AsymmetricOneEuroFilter(),
         count: UEKey.payloadCount
     )
+    private var prevObsUE: [Float] = Array(repeating: 0, count: UEKey.payloadCount)
+    private var ticksSinceFreshObs: Int = 0
+    private var appliedSmoothingLevel: SmoothingLevel = .medium
 
     // 45 ms bilabial plosive pulse timer (P/B/M)
     private var plosivePulseRemaining: Float = 0
@@ -258,7 +262,31 @@ public final class OculomotorSynthesizer {
         accumulatedVORYawDeg = 0
         accumulatedVORPitchDeg = 0
         plosivePulseRemaining = 0
-        for i in 0..<faceFilters.count { faceFilters[i].reset() }
+        for i in 0..<faceFilters.count {
+            faceFilters[i].reset()
+            prevObsUE[i] = 0
+        }
+        ticksSinceFreshObs = 0
+    }
+
+    private func syncFilterTuningIfNeeded() {
+        guard appliedSmoothingLevel != smoothingLevel else { return }
+        appliedSmoothingLevel = smoothingLevel
+        let aCut = smoothingLevel.attackMinCutoff
+        let aBeta = smoothingLevel.attackBeta
+        let rCut = smoothingLevel.releaseMinCutoff
+        let rBeta = smoothingLevel.releaseBeta
+        for i in 0..<faceFilters.count {
+            faceFilters[i].attackMinCutoff = aCut
+            faceFilters[i].attackBeta = aBeta
+            faceFilters[i].releaseMinCutoff = rCut
+            faceFilters[i].releaseBeta = rBeta
+        }
+        let fixCut = smoothingLevel.fixationCutoff
+        fixYawR.minCutoff = fixCut
+        fixPitchR.minCutoff = fixCut
+        fixYawL.minCutoff = fixCut
+        fixPitchL.minCutoff = fixCut
     }
 
     /// Advances the 90 Hz synthesizer by one tick (`dt ~= 0.01111 s`).
@@ -298,13 +326,19 @@ public final class OculomotorSynthesizer {
             hasHeadPose = true
         }
 
+        syncFilterTuningIfNeeded()
+
         if isFreshObservation {
+            prevObsUE = latestObs.directUEOverrides
             latestObs = observation
+            ticksSinceFreshObs = 0
             history.push(observation)
             // Softly decay accumulated inter-frame VOR delta instead of hard-zeroing so VOR readout & lock stay smooth
             accumulatedVORYawDeg *= 0.35
             accumulatedVORPitchDeg *= 0.35
             handleFreshCameraFrame(observation, now: now)
+        } else {
+            ticksSinceFreshObs = min(3, ticksSinceFreshObs + 1)
         }
 
         // Safety guard: never allow BlinkLatch gaze freeze to hang > 0.35s on ambiguous mid-blink frames
@@ -431,7 +465,9 @@ public final class OculomotorSynthesizer {
         ue[UEKey.eyeClosedRight.rawValue] = clamp01(max(lidR, nonBlinkLidR * (isGazeFrozenForBlink ? 1.0 : 0.6)))
         ue[UEKey.eyeClosedLeft.rawValue] = clamp01(max(lidL, nonBlinkLidL * (isGazeFrozenForBlink ? 1.0 : 0.6)))
 
-        // Populate bytes 14..90 via Asymmetric One-Euro filter
+        // Populate bytes 14..90 via 30->90 Hz linear interpolation + Asymmetric One-Euro filter!
+        // Interpolating across the 3 ticks per 30 Hz camera frame eliminates 3x derivative velocity spikes!
+        let interpFrac = min(1.0, Float(ticksSinceFreshObs + 1) / 3.0)
         for idx in 14...90 {
             // Skip strictly zeroed nasal constrict & cheek suck unless opted in
             if idx == UEKey.nasalConstrictRight.rawValue || idx == UEKey.nasalConstrictLeft.rawValue
@@ -439,8 +475,10 @@ public final class OculomotorSynthesizer {
                 ue[idx] = 0
                 continue
             }
-            let raw = idx < latestObs.directUEOverrides.count ? latestObs.directUEOverrides[idx] : 0
-            ue[idx] = faceFilters[idx].filter(raw, dt: dt)
+            let targetRaw = idx < latestObs.directUEOverrides.count ? latestObs.directUEOverrides[idx] : 0
+            let prevRaw = idx < prevObsUE.count ? prevObsUE[idx] : targetRaw
+            let smoothRaw = prevRaw + (targetRaw - prevRaw) * interpFrac
+            ue[idx] = faceFilters[idx].filter(smoothRaw, dt: dt)
         }
 
         // Mic Plosive Assist: 45 ms MouthClosed / MouthPress pulse during P/B/M consonant valleys while JawOpen > 0.12
@@ -583,16 +621,17 @@ public final class OculomotorSynthesizer {
         let stepDegR = simd_length(targetR - anchorRight)
         let stepDegL = simd_length(targetL - anchorLeft)
         let stepDeg = max(stepDegR, stepDegL)
-        let varianceHigh = max(obs.gazeVariance.x, obs.gazeVariance.y) > 2.0
+        let varianceHigh = max(obs.gazeVariance.x, obs.gazeVariance.y) > 7.5
 
-        // 3. Saccade Trigger (> 2.5 deg outside a blink) or mid-flight endpoint refinement
+        // 3. Saccade Trigger (> 4.2 deg outside a blink) or mid-flight endpoint refinement
+        // Raised from 2.5 deg so calibrated 1-2 deg pupil jitter stays locked in smooth FIXATION!
         if oculoState == .saccade {
             if !varianceHigh {
                 // Refine landing endpoint cleanly when low-variance frame t+1 arrives
                 saccadeTargetRight = targetR
                 saccadeTargetLeft = targetL
             }
-        } else if stepDeg > 2.5 || varianceHigh {
+        } else if stepDeg > 4.2 || varianceHigh {
             oculoState = .saccade
             saccadeStartRight = currentGazeRight
             saccadeStartLeft = currentGazeLeft
@@ -603,9 +642,9 @@ public final class OculomotorSynthesizer {
             let ms = min(75.0, max(35.0, 25.0 + 1.8 * stepDeg))
             saccadeDuration = ms / 1000.0
         } else {
-            // Micro-adjustment inside FIXATION anchor
-            anchorRight = anchorRight * 0.65 + targetR * 0.35
-            anchorLeft = anchorLeft * 0.65 + targetL * 0.35
+            // Smooth micro-adjustment inside FIXATION anchor
+            anchorRight = anchorRight * 0.78 + targetR * 0.22
+            anchorLeft = anchorLeft * 0.78 + targetL * 0.22
         }
     }
 

@@ -52,6 +52,7 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
         var blinkLatchEnabled: Bool = true
         var micPlosiveEnabled: Bool = false
         var perEyeGazeEnabled: Bool = true
+        var smoothingLevel: SmoothingLevel = .medium
         var immersiveOpen: Bool = false
     }
     private let synthConfigLock = OSAllocatedUnfairLock(initialState: SynthConfig())
@@ -97,12 +98,13 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
         synthConfigLock.withLock { $0.syntheticDemo = enabled }
     }
 
-    public func setSynthFlags(vor: Bool, blinkLatch: Bool, micPlosive: Bool, perEyeGaze: Bool) {
+    public func setSynthFlags(vor: Bool, blinkLatch: Bool, micPlosive: Bool, perEyeGaze: Bool, smoothing: SmoothingLevel) {
         synthConfigLock.withLock {
             $0.vorEnabled = vor
             $0.blinkLatchEnabled = blinkLatch
             $0.micPlosiveEnabled = micPlosive
             $0.perEyeGazeEnabled = perEyeGaze
+            $0.smoothingLevel = smoothing
         }
     }
 
@@ -163,6 +165,7 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
         synthesizer.blinkLatchEnabled = cfg.blinkLatchEnabled
         synthesizer.micPlosiveEnabled = cfg.micPlosiveEnabled
         synthesizer.perEyeGazeEnabled = cfg.perEyeGazeEnabled
+        synthesizer.smoothingLevel = cfg.smoothingLevel
 
         var headYaw: Float? = nil
         var headPitch: Float? = nil
@@ -331,6 +334,7 @@ public final class TrackingCoordinator: ObservableObject {
     @Published public var mouthGain: Float = 1.25
     @Published public var eyeGain: Float = 1.25
     @Published public var symmetryAssist: SymmetryAssistLevel = .balanced
+    @Published public var smoothingLevel: SmoothingLevel = .medium
     @Published public var activePreset: AvatarPreset = .balanced
     @Published public var activeWizardStep: CalibrationStep? = nil
     @Published public var wizardGazeOnlyMode: Bool = false
@@ -592,6 +596,7 @@ public final class TrackingCoordinator: ObservableObject {
         mouthGain = 1.25
         eyeGain = 1.25
         symmetryAssist = .balanced
+        smoothingLevel = .medium
         if micPlosiveEnabled {
             toggleMicPlosive(false)
         }
@@ -604,7 +609,8 @@ public final class TrackingCoordinator: ObservableObject {
             vor: vorLockEnabled,
             blinkLatch: blinkLatchEnabled,
             micPlosive: micPlosiveEnabled,
-            perEyeGaze: perEyeGazeEnabled
+            perEyeGaze: perEyeGazeEnabled,
+            smoothing: smoothingLevel
         )
     }
 

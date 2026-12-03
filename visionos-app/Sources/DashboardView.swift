@@ -1005,6 +1005,22 @@ public struct DashboardView: View {
             .hoverEffect(.highlight)
 
             Button {
+                coordinator.smoothingLevel = coordinator.smoothingLevel.next()
+                coordinator.applySynthSettings()
+            } label: {
+                Text(coordinator.smoothingLevel.label)
+                    .font(.caption.bold())
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+            }
+            .buttonStyle(.bordered)
+            .tint(Color.teal)
+            .buttonBorderShape(.capsule)
+            .contentShape(Capsule())
+            .hoverEffect(.highlight)
+
+            Button {
                 if coordinator.eyeGain < 1.12 {
                     coordinator.eyeGain = 1.25
                 } else if coordinator.eyeGain < 1.45 {

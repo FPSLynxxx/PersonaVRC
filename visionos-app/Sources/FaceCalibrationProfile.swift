@@ -148,6 +148,67 @@ public enum AvatarPreset: String, CaseIterable, Sendable {
     }
 }
 
+/// Live anti-jitter smoothing level for the 90 Hz Oculomotor & Face Synthesizer.
+public enum SmoothingLevel: Int, CaseIterable, Sendable {
+    case low = 0
+    case medium = 1
+    case high = 2
+
+    public var label: String {
+        switch self {
+        case .low: return "Smooth: Low"
+        case .medium: return "Smooth: Med"
+        case .high: return "Smooth: High"
+        }
+    }
+
+    public var attackMinCutoff: Float {
+        switch self {
+        case .low: return 2.4
+        case .medium: return 1.5
+        case .high: return 0.95
+        }
+    }
+
+    public var attackBeta: Float {
+        switch self {
+        case .low: return 0.35
+        case .medium: return 0.18
+        case .high: return 0.10
+        }
+    }
+
+    public var releaseMinCutoff: Float {
+        switch self {
+        case .low: return 1.6
+        case .medium: return 1.0
+        case .high: return 0.65
+        }
+    }
+
+    public var releaseBeta: Float {
+        switch self {
+        case .low: return 0.22
+        case .medium: return 0.11
+        case .high: return 0.06
+        }
+    }
+
+    public var fixationCutoff: Float {
+        switch self {
+        case .low: return 0.55
+        case .medium: return 0.35
+        case .high: return 0.22
+        }
+    }
+
+    public func next() -> SmoothingLevel {
+        let all = Self.allCases
+        let idx = all.firstIndex(of: self) ?? 0
+        return all[(idx + 1) % all.count]
+    }
+}
+
 /// Smart Symmetry Assist level: gently equalizes mild noise/weak-side lag when |L - R| is small,
 /// while dropping smoothly to 0% blend on intentional smirks, winks, and single-brow raises.
 public enum SymmetryAssistLevel: Int, CaseIterable, Sendable {
