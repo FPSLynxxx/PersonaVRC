@@ -63,10 +63,15 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
     }
     private let configLock = OSAllocatedUnfairLock(initialState: Config())
 
-    // Roll-leveled, IOD-normalized neutral mouth/brow baseline (zero-calibration + manual reset)
+    // Roll-leveled, IOD-normalized neutral mouth/eye/brow baseline (zero-calibration + manual reset)
     private struct FaceNeutralBaseline {
         var calibrated: Bool = false
         var sampleCount: Int = 0
+        var earRight: Float = 0.29
+        var earLeft: Float = 0.29
+        var pupilRelYRight: Float = 0.0
+        var pupilRelYLeft: Float = 0.0
+        var noseTipY: Float = -0.48
         var mouthWidthIOD: Float = 0.76
         var mouthHalfLeftIOD: Float = 0.38
         var mouthHalfRightIOD: Float = 0.38
@@ -552,9 +557,79 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         }
 
         // Vision coordinates have +Y upward, +X right. After unrolling around eyeMid in IOD units:
-        //   rightEye sits near (-0.5, 0), leftEye sits near (+0.5, 0), nose ~ (0, -0.45), mouth ~ (0, -1.05).
-        let rightEyeMetrics = analyzeEye(contour: lm.rightEye, pupil: lm.rightPupil)
-        let leftEyeMetrics = analyzeEye(contour: lm.leftEye, pupil: lm.leftPupil)
+        //   eyes sit near (-0.5, 0) and (+0.5, 0), nose ~ (0, -0.45), mouth ~ (0, -1.05).
+        let rEyeU = unroll(rawREye)
+        let lEyeU = unroll(rawLEye)
+        let rPupilU = unroll(toImage(lm.rightPupil?.normalizedPoints))
+        let lPupilU = unroll(toImage(lm.leftPupil?.normalizedPoints))
+        let rBrowU = unroll(toImage(lm.rightEyebrow?.normalizedPoints))
+        let lBrowU = unroll(toImage(lm.leftEyebrow?.normalizedPoints))
+        let noseU = unroll(toImage(lm.nose?.normalizedPoints))
+        let outerLipsU = unroll(toImage(lm.outerLips?.normalizedPoints))
+        let innerLipsU = unroll(toImage(lm.innerLips?.normalizedPoints))
+
+        // Estimate head pitch proxy from vertical nose-tip position in IOD space (+ = looking up, - = looking down)
+        // plus Vision's native 3D face.pitch when provided.
+        let curNoseTipY: Float = noseU.isEmpty ? -0.48 : Float(noseU.min(by: { $0.y < $1.y })!.y)
+        let vnPitchRad: Float = face.pitch?.floatValue ?? 0.0
+        let pitchDeltaIOD: Float = faceBaseline.sampleCount > 0 ? (curNoseTipY - faceBaseline.noseTipY) : 0.0
+        // Positive = pitched up, Negative = pitched down (in approximate degrees-normalized [-1, 1] units)
+        let headPitchNorm: Float = max(-1.0, min(1.0, (pitchDeltaIOD * 4.0) + (vnPitchRad * 1.4)))
+
+        // Analyze eyes in roll-leveled IOD coordinates with width-normalized vertical gaze
+        // (eliminates gaze jumping when lids narrow) & downward-gaze EAR compensation
+        var rightEyeMetrics = analyzeEyeIOD(
+            contour: rEyeU,
+            pupil: rPupilU,
+            baseEAR: faceBaseline.earRight,
+            basePupilRelY: faceBaseline.pupilRelYRight,
+            headPitchNorm: headPitchNorm
+        )
+        var leftEyeMetrics = analyzeEyeIOD(
+            contour: lEyeU,
+            pupil: lPupilU,
+            baseEAR: faceBaseline.earLeft,
+            basePupilRelY: faceBaseline.pupilRelYLeft,
+            headPitchNorm: headPitchNorm
+        )
+
+        // Auto-calibrate resting neutral EAR, pupil vertical center, and nose Y on calm open-eye frames
+        if faceBaseline.sampleCount < 20 && rightEyeMetrics.valid && leftEyeMetrics.valid {
+            let eyesOpenEnough = rightEyeMetrics.ear > 0.16 && leftEyeMetrics.ear > 0.16
+            if faceBaseline.sampleCount == 0 || eyesOpenEnough {
+                let a: Float = faceBaseline.sampleCount == 0 ? 1.0 : 0.18
+                faceBaseline.earRight = faceBaseline.earRight * (1 - a) + rightEyeMetrics.ear * a
+                faceBaseline.earLeft = faceBaseline.earLeft * (1 - a) + leftEyeMetrics.ear * a
+                faceBaseline.pupilRelYRight = faceBaseline.pupilRelYRight * (1 - a) + rightEyeMetrics.rawPupilRelY * a
+                faceBaseline.pupilRelYLeft = faceBaseline.pupilRelYLeft * (1 - a) + leftEyeMetrics.rawPupilRelY * a
+                faceBaseline.noseTipY = faceBaseline.noseTipY * (1 - a) + curNoseTipY * a
+            }
+        }
+
+        // Unilateral Wink Isolation:
+        // When closing ONE eye, the open eye naturally narrows 15-25% (sympathetic squint).
+        // Detect clear asymmetry between open ratios and suppress false-positive closure/blink on the open eye!
+        if rightEyeMetrics.valid && leftEyeMetrics.valid {
+            let ratioR = rightEyeMetrics.openRatio
+            let ratioL = leftEyeMetrics.openRatio
+            let asymDiff = ratioL - ratioR // positive => Right eye much more closed than Left
+            if asymDiff > 0.15 && ratioR < 0.65 {
+                // Intentional RIGHT wink -> keep LEFT eye cleanly open, allow only gentle squint
+                let suppress = clamp01((asymDiff - 0.12) / 0.25)
+                leftEyeMetrics.eyeClosed = max(0, leftEyeMetrics.eyeClosed * (1.0 - 0.85 * suppress))
+                leftEyeMetrics.blinkProb = leftEyeMetrics.blinkProb * (1.0 - 0.90 * suppress)
+                // Mirror open eye's clean gaze onto winking eye so gaze stays locked on target
+                rightEyeMetrics.yawDeg = leftEyeMetrics.yawDeg
+                rightEyeMetrics.pitchDeg = leftEyeMetrics.pitchDeg
+            } else if asymDiff < -0.15 && ratioL < 0.65 {
+                // Intentional LEFT wink -> keep RIGHT eye cleanly open
+                let suppress = clamp01(((-asymDiff) - 0.12) / 0.25)
+                rightEyeMetrics.eyeClosed = max(0, rightEyeMetrics.eyeClosed * (1.0 - 0.85 * suppress))
+                rightEyeMetrics.blinkProb = rightEyeMetrics.blinkProb * (1.0 - 0.90 * suppress)
+                leftEyeMetrics.yawDeg = rightEyeMetrics.yawDeg
+                leftEyeMetrics.pitchDeg = rightEyeMetrics.pitchDeg
+            }
+        }
 
         if rightEyeMetrics.valid || leftEyeMetrics.valid {
             flags.insert(.eyesValid)
@@ -587,15 +662,6 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         ue[UEKey.eyeSquintRight.rawValue] = rightEyeMetrics.eyeSquint
         ue[UEKey.eyeSquintLeft.rawValue] = leftEyeMetrics.eyeSquint
 
-        // Roll-leveled, IOD-normalized eyebrows
-        let rEyeU = unroll(rawREye)
-        let lEyeU = unroll(rawLEye)
-        let rBrowU = unroll(toImage(lm.rightEyebrow?.normalizedPoints))
-        let lBrowU = unroll(toImage(lm.leftEyebrow?.normalizedPoints))
-        let noseU = unroll(toImage(lm.nose?.normalizedPoints))
-        let outerLipsU = unroll(toImage(lm.outerLips?.normalizedPoints))
-        let innerLipsU = unroll(toImage(lm.innerLips?.normalizedPoints))
-
         analyzeBrowsIOD(
             rBrow: rBrowU,
             lBrow: lBrowU,
@@ -604,11 +670,12 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             into: &ue
         )
 
-        // Roll-leveled, IOD-normalized, auto-neutral-calibrated lower face & mouth
+        // Roll-leveled, IOD-normalized, pitch-compensated, auto-neutral-calibrated lower face & mouth
         analyzeMouthIOD(
             outer: outerLipsU,
             inner: innerLipsU,
             nose: noseU,
+            headPitchNorm: headPitchNorm,
             gain: mouthGain,
             into: &ue
         )
@@ -629,44 +696,80 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         var valid: Bool = false
         var yawDeg: Float = 0
         var pitchDeg: Float = 0
+        var ear: Float = 0.29
+        var openRatio: Float = 1.0
+        var rawPupilRelY: Float = 0
         var eyeClosed: Float = 0
         var blinkProb: Float = 0
         var eyeWide: Float = 0
         var eyeSquint: Float = 0
     }
 
-    private func analyzeEye(contour: VNFaceLandmarkRegion2D?, pupil: VNFaceLandmarkRegion2D?) -> EyeMetrics {
-        guard let pts = contour?.normalizedPoints, pts.count >= 4 else { return EyeMetrics() }
+    /// Roll-leveled IOD eye analyzer:
+    /// - Uses stable eye WIDTH (not shrinking lid height!) as vertical gaze divisor so looking down
+    ///   never amplifies vertical jitter into wild gaze jumps.
+    /// - Uses per-eye calibrated neutral EAR + downward-gaze / head-pitch compensation so looking down
+    ///   never triggers false eye closure.
+    private func analyzeEyeIOD(
+        contour: [CGPoint],
+        pupil: [CGPoint],
+        baseEAR: Float,
+        basePupilRelY: Float,
+        headPitchNorm: Float
+    ) -> EyeMetrics {
+        guard contour.count >= 4 else { return EyeMetrics() }
 
-        var minX: CGFloat = 1, maxX: CGFloat = 0, minY: CGFloat = 1, maxY: CGFloat = 0
-        for p in pts {
+        var minX: CGFloat = 10, maxX: CGFloat = -10, minY: CGFloat = 10, maxY: CGFloat = -10
+        for p in contour {
             minX = min(minX, p.x); maxX = max(maxX, p.x)
             minY = min(minY, p.y); maxY = max(maxY, p.y)
         }
-        let width = max(0.001, maxX - minX)
-        let height = max(0.0001, maxY - minY)
-        let ear = Float(height / width) // Typical open EAR ~0.26-0.34; closed ~0.08-0.14
+        let width = max(0.05, Float(maxX - minX))
+        let height = max(0.005, Float(maxY - minY))
+        let ear = height / width
 
-        let eyeClosed = clamp01((0.24 - ear) / 0.13)
-        let blinkProb = clamp01((0.23 - ear) / 0.10)
-        let eyeWide = clamp01((ear - 0.34) / 0.14)
-        let eyeSquint = clamp01((0.27 - ear) / 0.09) * (1.0 - eyeClosed)
-
+        // Compute pupil gaze relative to stable eye corners (inner/outer corner Y is immune to upper-lid descent!)
         var yawDeg: Float = 0
         var pitchDeg: Float = 0
-        if let p = pupil?.normalizedPoints.first {
-            let cx = (minX + maxX) * 0.5
-            let cy = (minY + maxY) * 0.5
-            let normX = Float((p.x - cx) / (width * 0.5))
-            let normY = Float((p.y - cy) / (height * 0.5))
-            yawDeg = max(-32, min(32, normX * 28.0))
-            pitchDeg = max(-24, min(24, normY * 22.0))
+        var rawPupilRelY: Float = 0
+        if let p = pupil.first {
+            let cx = Float(minX + maxX) * 0.5
+            // Corner anchor Y = average of leftmost and rightmost eye contour points (doesn't drop on blinks!)
+            let leftCorner = contour.min(by: { $0.x < $1.x })!
+            let rightCorner = contour.max(by: { $0.x < $1.x })!
+            let cornerMidY = Float(leftCorner.y + rightCorner.y) * 0.5
+
+            let normX = (Float(p.x) - cx) / (width * 0.42)
+            // Divide vertical pupil offset by stable eye WIDTH (eyeball radius ~ 0.30 * eyeWidth)
+            rawPupilRelY = (Float(p.y) - cornerMidY) / (width * 0.30)
+            let centeredRelY = rawPupilRelY - basePupilRelY
+
+            // Mildly damp horizontal yaw crosstalk during strong vertical head pitch
+            let pitchDamp: Float = 1.0 - 0.25 * min(1.0, abs(headPitchNorm))
+            yawDeg = max(-30, min(30, normX * 26.0 * pitchDamp))
+            pitchDeg = max(-22, min(22, centeredRelY * 22.0))
         }
+
+        // Compensate expected open EAR when looking down (upper lid naturally descends with downward gaze/pitch)
+        let downLookFactor = clamp01((-pitchDeg - 4.0) / 18.0)
+        let headPitchFactor = clamp01(abs(headPitchNorm) * 0.85)
+        let expectedOpenEAR = max(0.14, baseEAR * (1.0 - 0.26 * downLookFactor - 0.16 * headPitchFactor))
+        let openRatio = ear / expectedOpenEAR
+
+        // Tighter, pitch-immune closure & blink onset curves:
+        // Open eye ~ 0.85-1.10; subtle squint ~ 0.65-0.82; true close/blink < 0.55
+        let eyeClosed = clamp01((0.72 - openRatio) / 0.36)
+        let blinkProb = clamp01((0.60 - openRatio) / 0.26)
+        let eyeWide = clamp01((openRatio - 1.15) / 0.35)
+        let eyeSquint = clamp01((0.86 - openRatio) / 0.28) * (1.0 - eyeClosed * 0.85)
 
         return EyeMetrics(
             valid: true,
             yawDeg: yawDeg,
             pitchDeg: pitchDeg,
+            ear: ear,
+            openRatio: openRatio,
+            rawPupilRelY: rawPupilRelY,
             eyeClosed: eyeClosed,
             blinkProb: blinkProb,
             eyeWide: eyeWide,
@@ -725,6 +828,7 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         outer: [CGPoint],
         inner: [CGPoint],
         nose: [CGPoint],
+        headPitchNorm: Float,
         gain: Float,
         into ue: inout [Float]
     ) {
@@ -800,17 +904,24 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         let jawLeft = clamp01(((jawShiftX - 0.030) / 0.13) * gain)
         let jawRight = clamp01(((-jawShiftX - 0.030) / 0.13) * gain)
 
-        // 3. Smile (MouthCornerPull R/L): combine per-side width expansion + roll-corrected upward corner lift
-        //    with gentle symmetric blend so broad smiles look even while preserving real unilateral smirks.
-        let totalWidthGain = max(0.0, (mouthW - b.mouthWidthIOD) / max(0.15, b.mouthWidthIOD))
-        let rightWidthGain = max(0.0, (halfRightW - b.mouthHalfRightIOD) / max(0.08, b.mouthHalfRightIOD))
-        let leftWidthGain = max(0.0, (halfLeftW - b.mouthHalfLeftIOD) / max(0.08, b.mouthHalfLeftIOD))
+        // 3. Smile (MouthCornerPull R/L): combine per-side width expansion + roll-corrected upward corner lift.
+        //    Compensate perspective pitch distortion: tilting head up/down foreshortens vertical corner-to-midY
+        //    distance and makes corners appear artificially lifted, so raise deadband proportionally to |headPitchNorm|.
+        let pitchAbs = abs(headPitchNorm)
+        let pitchSmileDeadband: Float = 0.025 * pitchAbs
+        let pitchLiftDeadband: Float = 0.026 * pitchAbs
 
-        let rightLift = max(0.0, rightCornerRelY - b.cornerRightRelY - 0.008)
-        let leftLift = max(0.0, leftCornerRelY - b.cornerLeftRelY - 0.008)
+        let totalWidthGain = max(0.0, (mouthW - b.mouthWidthIOD) / max(0.15, b.mouthWidthIOD) - pitchSmileDeadband)
+        let rightWidthGain = max(0.0, (halfRightW - b.mouthHalfRightIOD) / max(0.08, b.mouthHalfRightIOD) - pitchSmileDeadband)
+        let leftWidthGain = max(0.0, (halfLeftW - b.mouthHalfLeftIOD) / max(0.08, b.mouthHalfLeftIOD) - pitchSmileDeadband)
 
-        let rawSmileR = clamp01(((rightWidthGain * 3.4) + (totalWidthGain * 1.4) + (rightLift * 8.5)) * gain)
-        let rawSmileL = clamp01(((leftWidthGain * 3.4) + (totalWidthGain * 1.4) + (leftLift * 8.5)) * gain)
+        let rightLift = max(0.0, rightCornerRelY - b.cornerRightRelY - 0.012 - pitchLiftDeadband)
+        let leftLift = max(0.0, leftCornerRelY - b.cornerLeftRelY - 0.012 - pitchLiftDeadband)
+
+        // Require actual width expansion OR strong corner lift so pure perspective pitch never creates a ghost smile
+        let pitchAtten: Float = 1.0 - 0.35 * min(1.0, pitchAbs)
+        let rawSmileR = clamp01(((rightWidthGain * 3.4) + (totalWidthGain * 1.4) + (rightLift * 7.5)) * gain * pitchAtten)
+        let rawSmileL = clamp01(((leftWidthGain * 3.4) + (totalWidthGain * 1.4) + (leftLift * 7.5)) * gain * pitchAtten)
         // Stabilize mild 2D landmark noise between sides when both sides are smiling together
         let avgSmile = 0.5 * (rawSmileR + rawSmileL)
         let smileR = (rawSmileR > 0.12 && rawSmileL > 0.12) ? (rawSmileR * 0.65 + avgSmile * 0.35) : rawSmileR

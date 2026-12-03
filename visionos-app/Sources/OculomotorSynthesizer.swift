@@ -294,9 +294,9 @@ public final class OculomotorSynthesizer {
         if isFreshObservation {
             latestObs = observation
             history.push(observation)
-            // Reset inter-frame VOR accumulator when a fresh camera tick lands
-            accumulatedVORYawDeg = 0
-            accumulatedVORPitchDeg = 0
+            // Softly decay accumulated inter-frame VOR delta instead of hard-zeroing so VOR readout & lock stay smooth
+            accumulatedVORYawDeg *= 0.35
+            accumulatedVORPitchDeg *= 0.35
             handleFreshCameraFrame(observation, now: now)
         }
 
@@ -437,13 +437,16 @@ public final class OculomotorSynthesizer {
         prevObsEyeClosedR = obs.rawEyeClosedRight
         prevObsEyeClosedL = obs.rawEyeClosedLeft
 
-        // 1. BlinkLatch Onset Detection (Section 5.2.1)
-        let blinkTriggerR = blinkLatchEnabled && (obs.blinkProbRight > 0.40 || deltaClosedR > 0.25)
-        let blinkTriggerL = blinkLatchEnabled && (obs.blinkProbLeft > 0.40 || deltaClosedL > 0.25)
+        // 1. BlinkLatch Onset Detection (Section 5.2.1) — with unilateral wink isolation!
+        // Only trigger full BlinkLatch gaze rollback on BILATERAL blinks; during a one-eye wink,
+        // drive the winking eyelid cleanly without snapping the other eye shut or freezing live gaze!
+        let blinkTriggerR = blinkLatchEnabled && (obs.blinkProbRight > 0.55 || deltaClosedR > 0.32)
+        let blinkTriggerL = blinkLatchEnabled && (obs.blinkProbLeft > 0.55 || deltaClosedL > 0.32)
+        let bilateralBlink = blinkTriggerR && blinkTriggerL
         let anyBlinkTrigger = blinkTriggerR || blinkTriggerL
         let maxBlinkProb = max(obs.blinkProbRight, obs.blinkProbLeft)
 
-        if anyBlinkTrigger {
+        if bilateralBlink {
             if !isGazeFrozenForBlink {
                 // Roll active gaze back to camera snapshot t - 1 to erase pre-blink downward eye roll!
                 let prevSnap = history.snapshot(back: 1)
@@ -459,27 +462,45 @@ public final class OculomotorSynthesizer {
             }
             blinkClearFramesRemaining = 2
 
+            if case .open = blinkPhaseR {
+                blinkOnsetTimeR = now
+                blinkPhaseR = .closing(elapsed: 0, startVal: 0)
+            }
+            if case .open = blinkPhaseL {
+                blinkOnsetTimeL = now
+                blinkPhaseL = .closing(elapsed: 0, startVal: 0)
+            }
+            // Synchronize left & right phase on bilateral blink
+            if case .closing(let eR, _) = blinkPhaseR, case .closing(let eL, _) = blinkPhaseL {
+                let synced = max(eR, eL)
+                blinkPhaseR = .closing(elapsed: synced, startVal: 0)
+                blinkPhaseL = .closing(elapsed: synced, startVal: 0)
+            }
+            return
+        } else if anyBlinkTrigger {
+            // Unilateral wink: drive ONLY the winking eye's procedural lid without locking gaze or the other eye!
             if blinkTriggerR {
                 if case .open = blinkPhaseR {
                     blinkOnsetTimeR = now
                     blinkPhaseR = .closing(elapsed: 0, startVal: 0)
                 }
+            } else if case .holdingClosed = blinkPhaseR {
+                blinkPhaseR = .opening(elapsed: 0, startVal: 1)
             }
             if blinkTriggerL {
                 if case .open = blinkPhaseL {
                     blinkOnsetTimeL = now
                     blinkPhaseL = .closing(elapsed: 0, startVal: 0)
                 }
+            } else if case .holdingClosed = blinkPhaseL {
+                blinkPhaseL = .opening(elapsed: 0, startVal: 1)
             }
-            // Synchronize left & right phase when bilateral onset occurs within 33 ms
-            if abs(blinkOnsetTimeR - blinkOnsetTimeL) <= 0.033 {
-                if case .closing(let eR, _) = blinkPhaseR, case .closing(let eL, _) = blinkPhaseL {
-                    let synced = max(eR, eL)
-                    blinkPhaseR = .closing(elapsed: synced, startVal: 0)
-                    blinkPhaseL = .closing(elapsed: synced, startVal: 0)
-                }
+        } else {
+            // Neither eye triggering -> smoothly open any held unilateral wink
+            if !isGazeFrozenForBlink {
+                if case .holdingClosed = blinkPhaseR { blinkPhaseR = .opening(elapsed: 0, startVal: 1) }
+                if case .holdingClosed = blinkPhaseL { blinkPhaseL = .opening(elapsed: 0, startVal: 1) }
             }
-            return
         }
 
         // Release BlinkLatch 2 frames after blinkProb < 0.30

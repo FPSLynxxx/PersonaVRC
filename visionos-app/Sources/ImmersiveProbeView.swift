@@ -70,18 +70,40 @@ public struct ImmersiveProbeView: View {
         coordinator.immersiveProbeOpen = true
         guard WorldTrackingProvider.isSupported else { return }
 
-        // Allow ImmersiveSpace transition to settle cleanly before starting ARKitSession
-        try? await Task.sleep(for: .milliseconds(150))
-        guard !Task.isCancelled else { return }
+        // Retry up to 3 times with short settle delays so WorldTrackingProvider always locks reliably
+        var activeSession: ARKitSession? = nil
+        var activeProvider: WorldTrackingProvider? = nil
+        for attempt in 0..<3 {
+            let delayMs = attempt == 0 ? 180 : 350
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled else { return }
 
-        let session = ARKitSession()
-        let provider = WorldTrackingProvider()
-        do {
-            try await session.run([provider])
-        } catch {
-            return
+            let session = ARKitSession()
+            let provider = WorldTrackingProvider()
+            do {
+                try await session.run([provider])
+                // Wait briefly for provider.state to become .running
+                for _ in 0..<25 {
+                    if Task.isCancelled {
+                        session.stop()
+                        return
+                    }
+                    if provider.state == .running { break }
+                    try? await Task.sleep(for: .milliseconds(40))
+                }
+                if provider.state == .running {
+                    activeSession = session
+                    activeProvider = provider
+                    break
+                } else {
+                    session.stop()
+                }
+            } catch {
+                session.stop()
+            }
         }
 
+        guard let session = activeSession, let provider = activeProvider else { return }
         coordinator.attachWorldTrackingForImmersive(provider)
         defer {
             coordinator.detachWorldTrackingForImmersive()
@@ -89,7 +111,6 @@ public struct ImmersiveProbeView: View {
             session.stop()
         }
 
-        // Keep session alive until ImmersiveSpace is dismissed and this `.task` is cancelled
         while !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(250))
         }
