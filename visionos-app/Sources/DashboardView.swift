@@ -1,0 +1,572 @@
+import SwiftUI
+
+/// Primary visionOS HIG Liquid Glass control & live telemetry dashboard.
+/// Follows Apple visionOS HIG: 44-48pt capsule targets (>= 60pt spacing), restrained native glass,
+/// mandatory `.hoverEffect`, opt-in camera toggle, and standalone Live Tracking Preview.
+public struct DashboardView: View {
+    @ObservedObject var coordinator: TrackingCoordinator
+    @Environment(\.openImmersiveSpace) private var openImmersiveSpace
+    @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
+
+    public init(coordinator: TrackingCoordinator) {
+        self.coordinator = coordinator
+    }
+
+    public var body: some View {
+        ScrollView {
+            VStack(spacing: 20) {
+                headerBar
+                HStack(alignment: .top, spacing: 20) {
+                    leftColumn
+                    rightColumn
+                }
+                controlsFooter
+            }
+            .padding(24)
+        }
+        .frame(minWidth: 980, minHeight: 680)
+        .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+    }
+
+    // MARK: - Header
+
+    private var headerBar: some View {
+        HStack(spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text("PersonaVRC PoC")
+                    .font(.title.bold())
+                Text("30 Hz Stateful ANE Perception  →  90 Hz Oculomotor Synth  →  108B WMM AC_VO UDP")
+                    .font(.subheadline)
+                    .foregroundStyle(Color.secondary)
+            }
+            Spacer()
+            statusPill(
+                label: coordinator.telemetry.frame.state.rawValue,
+                color: stateColor(coordinator.telemetry.frame.state)
+            )
+            statusPill(
+                label: String(format: "Synth %.0f Hz", coordinator.telemetry.synthFPS),
+                color: coordinator.telemetry.synthFPS > 80 ? Color.green : Color.orange
+            )
+            statusPill(
+                label: coordinator.telemetry.capture.isRunning
+                    ? String(format: "Cam %.1f fps", coordinator.telemetry.capture.captureFPS)
+                    : "Cam Idle",
+                color: coordinator.telemetry.capture.isRunning ? Color.cyan : Color.secondary
+            )
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 14)
+        .background(Color.black.opacity(0.18), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+    }
+
+    // MARK: - Left Column: Live Eye/Face Preview + Persona Camera Feed
+
+    private var leftColumn: some View {
+        VStack(spacing: 18) {
+            ocularVisualizerCard
+            personaCameraCard
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private var ocularVisualizerCard: some View {
+        let frame = coordinator.telemetry.frame
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("Live 90 Hz Ocular Preview", systemImage: "eye.circle.fill")
+                    .font(.headline)
+                Spacer()
+                if frame.blinkLatchActive {
+                    statusPill(label: "BLINK ROLLBACK", color: Color.purple)
+                }
+                if frame.micPlosivePulseActive {
+                    statusPill(label: "P/B/M PULSE", color: Color.pink)
+                }
+            }
+
+            HStack(spacing: 28) {
+                EyePreviewCanvas(
+                    title: "Right Eye (Anat.)",
+                    yawDeg: frame.yawRightDeg,
+                    pitchDeg: frame.pitchRightDeg,
+                    closed: frame.eyeClosedRight
+                )
+                EyePreviewCanvas(
+                    title: "Left Eye (Anat.)",
+                    yawDeg: frame.yawLeftDeg,
+                    pitchDeg: frame.pitchLeftDeg,
+                    closed: frame.eyeClosedLeft
+                )
+            }
+            .frame(maxWidth: .infinity)
+
+            HStack(spacing: 18) {
+                metricBadge(
+                    title: "Vergence",
+                    value: String(format: "%.1f°", frame.convergenceDeg),
+                    accent: Color.cyan
+                )
+                metricBadge(
+                    title: "VOR ΔYaw",
+                    value: String(format: "%+.1f°", frame.vorDeltaYawDeg),
+                    accent: coordinator.telemetry.headTrackingActive ? Color.green : Color.secondary
+                )
+                metricBadge(
+                    title: "VOR ΔPitch",
+                    value: String(format: "%+.1f°", frame.vorDeltaPitchDeg),
+                    accent: coordinator.telemetry.headTrackingActive ? Color.green : Color.secondary
+                )
+                metricBadge(
+                    title: "Flags",
+                    value: flagsSummary(frame.flags),
+                    accent: frame.flags.contains(.faceValid) ? Color.green : Color.orange
+                )
+            }
+        }
+        .padding(18)
+        .background(Color.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+
+    private var personaCameraCard: some View {
+        let cap = coordinator.telemetry.capture
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Loop A: Persona Virtual Camera", systemImage: "video.fill")
+                    .font(.headline)
+                Spacer()
+                Text(cap.cameraName)
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
+            }
+
+            HStack(spacing: 16) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(Color.black.opacity(0.35))
+                        .frame(width: 210, height: 158)
+                    if let cg = coordinator.previewImage {
+                        Image(decorative: cg, scale: 1.0)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 210, height: 158)
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    } else {
+                        VStack(spacing: 8) {
+                            Image(systemName: "person.crop.circle.badge.questionmark")
+                                .font(.system(size: 30))
+                                .foregroundStyle(Color.secondary)
+                            Text(coordinator.syntheticDemoMode ? "Synthetic Demo Active" : "Camera Off (Opt-In)")
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    diagRow("Format", "\(cap.resolution)  \(cap.pixelFormat)")
+                    diagRow("Luma Δ", String(format: "%.2f / 255", cap.lumaDelta))
+                    diagRow("Idle Gate", cap.idleGateActive ? "SKIPPED (0% NPU)" : "ACTIVE")
+                    diagRow("Skipped", "\(cap.idleSkippedFrames) / \(cap.totalFrames) frames")
+                    diagRow("Face Lock", cap.faceDetected ? "YES" : "NO")
+                    if let err = cap.lastError {
+                        Text(err)
+                            .font(.caption2)
+                            .foregroundStyle(Color.orange)
+                            .lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(18)
+        .background(Color.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+
+    // MARK: - Right Column: ANE Audit + Top UE Weights + UDP Transport
+
+    private var rightColumn: some View {
+        VStack(spacing: 18) {
+            aneAuditCard
+            expressionsCard
+            udpTransportCard
+        }
+        .frame(maxWidth: .infinity)
+    }
+
+    private var aneAuditCard: some View {
+        let audit = coordinator.telemetry.aneAudit
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Stateful ANE (MLState + MLComputePlan)", systemImage: "cpu.fill")
+                    .font(.headline)
+                Spacer()
+                statusPill(
+                    label: audit.modelLoaded ? "0% GPU" : "No Model",
+                    color: audit.modelLoaded && audit.gpuOperations == 0 ? Color.green : Color.orange
+                )
+            }
+
+            Text(audit.statusMessage)
+                .font(.caption)
+                .foregroundStyle(Color.secondary)
+
+            HStack(spacing: 14) {
+                metricBadge(
+                    title: "ANE Ops",
+                    value: "\(audit.aneOperations)/\(audit.totalOperations)",
+                    accent: Color.mint
+                )
+                metricBadge(
+                    title: "p50 Latency",
+                    value: String(format: "%.2f ms", coordinator.telemetry.aneP50Ms),
+                    accent: Color.cyan
+                )
+                metricBadge(
+                    title: "p95 Latency",
+                    value: String(format: "%.2f ms", coordinator.telemetry.aneP95Ms),
+                    accent: Color.blue
+                )
+                metricBadge(
+                    title: "Runs",
+                    value: "\(coordinator.telemetry.aneInferenceCount)",
+                    accent: Color.indigo
+                )
+            }
+        }
+        .padding(18)
+        .background(Color.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+
+    private var expressionsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Live Unified Expressions (102B Blob)", systemImage: "face.smiling.inverse")
+                    .font(.headline)
+                Spacer()
+                Text("Asymmetric 1€")
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
+            }
+
+            VStack(spacing: 7) {
+                ForEach(Array(coordinator.telemetry.topExpressions.enumerated()), id: \.offset) { _, item in
+                    HStack(spacing: 10) {
+                        Text(item.name)
+                            .font(.caption.monospaced())
+                            .frame(width: 122, alignment: .leading)
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Color.white.opacity(0.12))
+                                Capsule()
+                                    .fill(Color.cyan.opacity(0.85))
+                                    .frame(width: max(2, geo.size.width * CGFloat(min(max(item.value, 0), 1))))
+                            }
+                        }
+                        .frame(height: 8)
+                        Text(String(format: "%.2f", item.value))
+                            .font(.caption2.monospacedDigit())
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+            }
+        }
+        .padding(18)
+        .background(Color.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+
+    private var udpTransportCard: some View {
+        let udp = coordinator.telemetry.udp
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("PC VRChat UDP Uplink (108B @ 90 Hz)", systemImage: "wifi")
+                    .font(.headline)
+                Spacer()
+                statusPill(
+                    label: udp.wmmVoiceQueueActive ? "WMM AC_VO" : "Socket Off",
+                    color: udp.wmmVoiceQueueActive ? Color.green : Color.secondary
+                )
+                statusPill(
+                    label: udp.dscpEFActive ? "DSCP EF" : "Best-Effort",
+                    color: udp.dscpEFActive ? Color.mint : Color.secondary
+                )
+            }
+
+            HStack(spacing: 12) {
+                TextField("PC IP", text: $coordinator.targetHost)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 165)
+                TextField("Port", text: $coordinator.targetPortText)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 82)
+                Button {
+                    coordinator.toggleUDP(!coordinator.udpEnabled)
+                } label: {
+                    Label(
+                        coordinator.udpEnabled ? "Stop Stream" : "Stream 90 Hz",
+                        systemImage: coordinator.udpEnabled ? "stop.fill" : "paperplane.fill"
+                    )
+                    .frame(minWidth: 132, minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(coordinator.udpEnabled ? Color.red : Color.cyan)
+                .buttonBorderShape(.capsule)
+                .contentShape(Capsule())
+                .hoverEffect(.highlight)
+            }
+
+            HStack(spacing: 16) {
+                Text("Sent: \(udp.packetsSent) pkts")
+                    .font(.caption.monospacedDigit())
+                Text("Errors: \(udp.sendErrors)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(udp.sendErrors > 0 ? Color.orange : Color.secondary)
+                if let err = udp.lastError {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundStyle(Color.orange)
+                }
+            }
+        }
+        .padding(18)
+        .background(Color.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+
+    // MARK: - Controls Footer (HIG 44-48pt Capsules, >= 16pt Spacing)
+
+    private var controlsFooter: some View {
+        VStack(spacing: 14) {
+            HStack(spacing: 16) {
+                Button {
+                    coordinator.toggleTracking(!coordinator.trackingEnabled)
+                } label: {
+                    Label(
+                        coordinator.trackingEnabled ? "Stop Persona Camera" : "Start Persona Camera",
+                        systemImage: coordinator.trackingEnabled ? "video.slash.fill" : "video.fill"
+                    )
+                    .frame(minWidth: 205, minHeight: 48)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(coordinator.trackingEnabled ? Color.orange : Color.green)
+                .buttonBorderShape(.capsule)
+                .contentShape(Capsule())
+                .hoverEffect(.highlight)
+
+                Button {
+                    coordinator.toggleSyntheticDemo(!coordinator.syntheticDemoMode)
+                } label: {
+                    Label(
+                        coordinator.syntheticDemoMode ? "Stop Demo Pattern" : "Synthetic Demo",
+                        systemImage: "waveform.path.ecg"
+                    )
+                    .frame(minWidth: 175, minHeight: 48)
+                }
+                .buttonStyle(.bordered)
+                .tint(coordinator.syntheticDemoMode ? Color.purple : Color.primary)
+                .buttonBorderShape(.capsule)
+                .contentShape(Capsule())
+                .hoverEffect(.highlight)
+
+                Button {
+                    coordinator.triggerManualBlinkTest()
+                } label: {
+                    Label("Test BlinkLatch", systemImage: "eye.slash")
+                        .frame(minWidth: 165, minHeight: 48)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .contentShape(Capsule())
+                .hoverEffect(.highlight)
+
+                Button {
+                    Task {
+                        if coordinator.immersiveProbeOpen {
+                            await dismissImmersiveSpace()
+                            coordinator.stopWorldTrackingForImmersive()
+                        } else {
+                            let res = await openImmersiveSpace(id: "ImmersiveProbe")
+                            if case .opened = res {
+                                await coordinator.startWorldTrackingForImmersive()
+                            }
+                        }
+                    }
+                } label: {
+                    Label(
+                        coordinator.immersiveProbeOpen ? "Exit Immersive Probe" : "Immersive Probe + VOR",
+                        systemImage: coordinator.immersiveProbeOpen ? "xmark.circle" : "visionpro"
+                    )
+                    .frame(minWidth: 215, minHeight: 48)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(coordinator.immersiveProbeOpen ? Color.red : Color.indigo)
+                .buttonBorderShape(.capsule)
+                .contentShape(Capsule())
+                .hoverEffect(.highlight)
+            }
+
+            HStack(spacing: 18) {
+                togglePill("Mirror Flip", isOn: $coordinator.mirrorHorizontal) {
+                    coordinator.applyCaptureSettings()
+                }
+                togglePill("ANE Benchmark", isOn: $coordinator.runANEBenchmark) {
+                    coordinator.applyCaptureSettings()
+                }
+                togglePill("Luma Idle Gate", isOn: $coordinator.idleGateEnabled) {
+                    coordinator.applyCaptureSettings()
+                }
+                togglePill("BlinkLatch", isOn: $coordinator.blinkLatchEnabled) {
+                    coordinator.applySynthSettings()
+                }
+                togglePill("VOR Lock", isOn: $coordinator.vorLockEnabled) {
+                    coordinator.applySynthSettings()
+                }
+                togglePill("Mic Plosives", isOn: $coordinator.micPlosiveEnabled) {
+                    coordinator.toggleMicPlosive(coordinator.micPlosiveEnabled)
+                }
+            }
+
+            Text("Local LAN only: Persona frames stay in volatile on-device memory and are never recorded or uploaded.")
+                .font(.caption2)
+                .foregroundStyle(Color.secondary)
+        }
+        .padding(16)
+        .background(Color.black.opacity(0.18), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+
+    // MARK: - Small Reusable Subviews
+
+    private func togglePill(_ title: String, isOn: Binding<Bool>, onChange: @escaping () -> Void) -> some View {
+        Button {
+            isOn.wrappedValue.toggle()
+            onChange()
+        } label: {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(isOn.wrappedValue ? Color.green : Color.secondary.opacity(0.5))
+                    .frame(width: 8, height: 8)
+                Text(title)
+                    .font(.caption.weight(.medium))
+            }
+            .padding(.horizontal, 14)
+            .frame(minHeight: 44)
+        }
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
+        .contentShape(Capsule())
+        .hoverEffect(.highlight)
+    }
+
+    private func statusPill(label: String, color: Color) -> some View {
+        Text(label)
+            .font(.caption.bold().monospaced())
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(color.opacity(0.22), in: Capsule())
+            .foregroundStyle(color)
+    }
+
+    private func metricBadge(title: String, value: String, accent: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(Color.secondary)
+            Text(value)
+                .font(.subheadline.bold().monospacedDigit())
+                .foregroundStyle(accent)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(10)
+        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func diagRow(_ key: String, _ value: String) -> some View {
+        HStack {
+            Text(key)
+                .font(.caption)
+                .foregroundStyle(Color.secondary)
+                .frame(width: 68, alignment: .leading)
+            Text(value)
+                .font(.caption.monospacedDigit())
+                .lineLimit(1)
+        }
+    }
+
+    private func stateColor(_ state: OculomotorState) -> Color {
+        switch state {
+        case .fixation: return Color.green
+        case .saccade: return Color.cyan
+        case .blinkLatch: return Color.purple
+        }
+    }
+
+    private func flagsSummary(_ flags: TrackingStatusFlags) -> String {
+        var parts: [String] = []
+        if flags.contains(.faceValid) { parts.append("FACE") }
+        if flags.contains(.eyesValid) { parts.append("EYES") }
+        if flags.contains(.occluded) { parts.append("OCC") }
+        return parts.isEmpty ? "NONE" : parts.joined(separator: "+")
+    }
+}
+
+/// Animated 90 Hz eye gaze + procedural eyelid visualizer for standalone reviewer & developer testing.
+private struct EyePreviewCanvas: View {
+    let title: String
+    let yawDeg: Float
+    let pitchDeg: Float
+    let closed: Float
+
+    var body: some View {
+        VStack(spacing: 8) {
+            ZStack {
+                Circle()
+                    .fill(Color.white.opacity(0.10))
+                    .overlay(Circle().stroke(Color.cyan.opacity(0.45), lineWidth: 2))
+                    .frame(width: 112, height: 112)
+
+                // Crosshair
+                Path { path in
+                    path.move(to: CGPoint(x: 56, y: 14))
+                    path.addLine(to: CGPoint(x: 56, y: 98))
+                    path.move(to: CGPoint(x: 14, y: 56))
+                    path.addLine(to: CGPoint(x: 98, y: 56))
+                }
+                .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                .frame(width: 112, height: 112)
+
+                // Iris + pupil displaced by synthesized yaw & pitch
+                let dx = CGFloat(max(-1.0, min(1.0, yawDeg / 32.0))) * 30.0
+                let dy = CGFloat(max(-1.0, min(1.0, -pitchDeg / 26.0))) * 26.0
+                ZStack {
+                    Circle()
+                        .fill(Color.cyan.opacity(0.85))
+                        .frame(width: 34, height: 34)
+                    Circle()
+                        .fill(Color.black)
+                        .frame(width: 16, height: 16)
+                    Circle()
+                        .fill(Color.white.opacity(0.9))
+                        .frame(width: 5, height: 5)
+                        .offset(x: -4, y: -4)
+                }
+                .offset(x: dx, y: dy)
+
+                // Procedural eyelid curtain driven by BlinkLatch
+                let lidHeight = CGFloat(max(0.0, min(1.0, closed))) * 112.0
+                VStack(spacing: 0) {
+                    Rectangle()
+                        .fill(Color.indigo.opacity(0.88))
+                        .frame(width: 112, height: lidHeight)
+                    Spacer(minLength: 0)
+                }
+                .frame(width: 112, height: 112)
+                .clipShape(Circle())
+            }
+
+            Text(title)
+                .font(.caption.weight(.semibold))
+            Text(String(format: "Y %+.1f°  P %+.1f°", yawDeg, pitchDeg))
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(Color.secondary)
+        }
+    }
+}

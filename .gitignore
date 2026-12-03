@@ -1,0 +1,23 @@
+# Xcode / Swift
+*.xcodeproj
+*.xcworkspace
+build/
+build-sim/
+DerivedData/
+*.ipa
+Payload/
+*.mlmodelc
+
+# Generated local ML package (built in CI or via ml/export_stateful_poc_model.py)
+# Keep checked-in placeholder gitkeep if needed
+visionos-app/Resources/PersonaFaceTracker.mlpackage/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# OS
+.DS_Store
+Thumbs.db

@@ -1,0 +1,155 @@
+name: Build & Test PersonaVRC (visionOS)
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: "GitHub macOS Apple Silicon runner (visionOS requires arm64)"
+        required: false
+        default: "macos-15"
+        type: choice
+        options:
+          - macos-15
+          - macos-26
+      include_ane_model:
+        description: "Export and bundle StatefulPersonaTracker.mlpackage (PyTorch + CoreMLTools)"
+        required: false
+        default: true
+        type: boolean
+      run_simulator_tests:
+        description: "Run visionOS Simulator XCTest suite"
+        required: false
+        default: true
+        type: boolean
+
+concurrency:
+  group: personavrc-visionos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Unsigned IPA (xros)
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+
+    steps:
+      - name: Checkout repository (SHA-256 compatible)
+        run: |
+          git clone --depth 1 --branch "${GITHUB_REF_NAME:-main}" \
+            "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Ensure visionOS SDK is available
+        run: |
+          xcodebuild -showsdks
+          if ! xcodebuild -showsdks | grep -q "xros"; then
+            echo "visionOS SDK not preinstalled; downloading..."
+            xcodebuild -downloadPlatform visionOS
+          fi
+
+      - name: Export Stateful Core ML ANE PoC Model (MLState FP16)
+        if: ${{ inputs.include_ane_model != false }}
+        run: |
+          python3 -m venv .venv-ml
+          source .venv-ml/bin/activate
+          pip install --upgrade pip
+          pip install --quiet numpy torch coremltools
+          python ml/export_stateful_poc_model.py \
+            --output visionos-app/Resources/PersonaFaceTracker.mlpackage
+          xcrun coremlcompiler compile \
+            visionos-app/Resources/PersonaFaceTracker.mlpackage \
+            /tmp/coreml-verify
+          ls -la /tmp/coreml-verify/PersonaFaceTracker.mlmodelc
+
+      - name: Generate Xcode project
+        working-directory: visionos-app
+        run: xcodegen generate
+
+      - name: Build unsigned visionOS app
+        working-directory: visionos-app
+        run: |
+          xcodebuild \
+            -project PersonaVRC.xcodeproj \
+            -scheme PersonaVRC \
+            -sdk xros \
+            -destination 'generic/platform=visionOS' \
+            -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package unsigned .ipa
+        working-directory: visionos-app
+        run: |
+          rm -rf Payload PersonaVRC-unsigned.ipa
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-xros/PersonaVRC.app Payload/
+          zip -r PersonaVRC-unsigned.ipa Payload
+          ls -lh PersonaVRC-unsigned.ipa
+
+      - name: Upload unsigned .ipa artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PersonaVRC-unsigned-ipa
+          path: visionos-app/PersonaVRC-unsigned.ipa
+          retention-days: 7
+
+  test-simulator:
+    name: Unit Tests (xrsimulator)
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.run_simulator_tests)
+    runs-on: ${{ inputs.runner || 'macos-15' }}
+
+    steps:
+      - name: Checkout repository (SHA-256 compatible)
+        run: |
+          git clone --depth 1 --branch "${GITHUB_REF_NAME:-main}" \
+            "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" .
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: visionos-app
+        run: xcodegen generate
+
+      - name: Run visionOS Simulator XCTest Suite
+        working-directory: visionos-app
+        run: |
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c "
+          import json, sys
+          data = json.load(sys.stdin)
+          for rt, devs in data.get('devices', {}).items():
+              if 'xrOS' in rt or 'visionOS' in rt:
+                  for d in devs:
+                      if d.get('isAvailable'):
+                          print(d['udid'])
+                          sys.exit(0)
+          " || true)
+
+          if [ -n "$SIM_ID" ]; then
+            echo "Running XCTest on visionOS Simulator: $SIM_ID"
+            xcodebuild test \
+              -project PersonaVRC.xcodeproj \
+              -scheme PersonaVRC \
+              -sdk xrsimulator \
+              -destination "platform=visionOS Simulator,id=$SIM_ID" \
+              -derivedDataPath build-sim \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY=""
+          else
+            echo "Compiling PersonaVRCTests for xrsimulator..."
+            xcodebuild build-for-testing \
+              -project PersonaVRC.xcodeproj \
+              -scheme PersonaVRC \
+              -sdk xrsimulator \
+              -destination 'generic/platform=visionOS Simulator' \
+              -derivedDataPath build-sim \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY=""
+          fi

@@ -1,0 +1,396 @@
+import ARKit
+import CoreGraphics
+import Foundation
+import QuartzCore
+import SwiftUI
+import os
+import simd
+
+/// Throttled (~15 Hz) immutable snapshot consumed by SwiftUI Dashboard & Immersive HUD.
+/// Prevents 90 Hz `@Published` re-evaluation overhead.
+public struct UITelemetrySnapshot: Sendable {
+    public var capture = CaptureDiagnostics()
+    public var aneAudit = ANEComputePlanAudit()
+    public var aneLastMs: Double = 0
+    public var aneP50Ms: Double = 0
+    public var aneP95Ms: Double = 0
+    public var aneInferenceCount: UInt64 = 0
+    public var udp = UDPTransportStats()
+    public var synthFPS: Double = 0
+    public var frame = SynthesizedFrame90Hz.empty
+    public var headTrackingActive: Bool = false
+    public var headYawDeg: Float = 0
+    public var headPitchDeg: Float = 0
+    public var micRMS: Float = 0
+    public var micRunning: Bool = false
+    public var immersiveProbeOpen: Bool = false
+    public var topExpressions: [(name: String, value: Float)] = []
+}
+
+/// Non-isolated real-time execution engine owning Loop A (30 Hz), Loop B (90 Hz),
+/// ARKit `WorldTrackingProvider`, `MicPlosiveMonitor`, and `PrioritizedUDPClient`.
+/// Keeps the 90 Hz synthesis timer 100% free of `@MainActor` hops or lock contention.
+public final class TrackingPipelineRuntime: @unchecked Sendable {
+    private let tripleBuffer = TripleBuffer<Observation30Hz>(initial: .empty)
+    public let aneTracker = ANEStatefulTracker()
+    public let captureEngine: PersonaCaptureEngine
+    private let synthesizer = OculomotorSynthesizer()
+    private let udpClient = PrioritizedUDPClient()
+    private let micMonitor = MicPlosiveMonitor()
+
+    private let synthQueue = DispatchQueue(label: "com.picode.avp.ft.synth90", qos: .userInteractive)
+    private var synthTimer: DispatchSourceTimer?
+
+    private let arkitSession = ARKitSession()
+    private let worldTracking = WorldTrackingProvider()
+    private let headPoseLock = OSAllocatedUnfairLock(initialState: (active: false, yawDeg: Float(0), pitchDeg: Float(0)))
+
+    private struct SynthConfig {
+        var syntheticDemo: Bool = false
+        var vorEnabled: Bool = true
+        var blinkLatchEnabled: Bool = true
+        var micPlosiveEnabled: Bool = false
+        var immersiveOpen: Bool = false
+    }
+    private let synthConfigLock = OSAllocatedUnfairLock(initialState: SynthConfig())
+
+    private var synthTickCount: UInt64 = 0
+    private var synthFPSStart: TimeInterval = 0
+    private var synthFPSCount: Int = 0
+    private var currentSynthFPS: Double = 0
+    private var syntheticPhaseTime: TimeInterval = 0
+    private var lastSyntheticObsTick: TimeInterval = 0
+
+    private let latestSnapshotLock = OSAllocatedUnfairLock(initialState: UITelemetrySnapshot())
+    public var onTelemetrySnapshot: ((UITelemetrySnapshot) -> Void)?
+
+    public init() {
+        self.captureEngine = PersonaCaptureEngine(tripleBuffer: tripleBuffer, aneTracker: aneTracker)
+    }
+
+    public func start90HzLoop() {
+        guard synthTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(flags: .strict, queue: synthQueue)
+        timer.schedule(deadline: .now(), repeating: .nanoseconds(11_111_111), leeway: .milliseconds(1))
+        synthFPSStart = CACurrentMediaTime()
+        timer.setEventHandler { [weak self] in
+            self?.run90HzTick()
+        }
+        timer.resume()
+        self.synthTimer = timer
+    }
+
+    public func currentSnapshot() -> UITelemetrySnapshot {
+        latestSnapshotLock.withLock { $0 }
+    }
+
+    public func setSyntheticDemo(_ enabled: Bool) {
+        synthConfigLock.withLock { $0.syntheticDemo = enabled }
+    }
+
+    public func setSynthFlags(vor: Bool, blinkLatch: Bool, micPlosive: Bool) {
+        synthConfigLock.withLock {
+            $0.vorEnabled = vor
+            $0.blinkLatchEnabled = blinkLatch
+            $0.micPlosiveEnabled = micPlosive
+        }
+    }
+
+    public func configureUDP(host: String, port: UInt16, enabled: Bool) {
+        udpClient.configure(host: host, port: port, enabled: enabled)
+    }
+
+    public func setMicRunning(_ enabled: Bool) {
+        if enabled {
+            micMonitor.start()
+        } else {
+            micMonitor.stop()
+        }
+    }
+
+    public func injectManualBlink() {
+        let now = CACurrentMediaTime()
+        var obs = Observation30Hz.empty
+        obs.captureTimestamp = now
+        obs.blinkProbRight = 0.95
+        obs.blinkProbLeft = 0.95
+        obs.rawEyeClosedRight = 0.92
+        obs.rawEyeClosedLeft = 0.92
+        obs.pitchRightDeg = -18.0
+        obs.pitchLeftDeg = -18.0
+        obs.flags = [.faceValid, .eyesValid]
+        tripleBuffer.publish(obs)
+    }
+
+    public func startWorldTracking() async {
+        synthConfigLock.withLock { $0.immersiveOpen = true }
+        guard WorldTrackingProvider.isSupported else { return }
+        do {
+            try await arkitSession.run([worldTracking])
+            headPoseLock.withLock { $0.active = true }
+        } catch {
+            headPoseLock.withLock { $0.active = false }
+        }
+    }
+
+    public func stopWorldTracking() {
+        synthConfigLock.withLock { $0.immersiveOpen = false }
+        headPoseLock.withLock { $0.active = false }
+        // visionOS 2.0 SDK: ARKitSession.stop() is synchronous
+        arkitSession.stop()
+    }
+
+    private func run90HzTick() {
+        let now = CACurrentMediaTime()
+        synthTickCount += 1
+        synthFPSCount += 1
+        if now - synthFPSStart >= 1.0 {
+            currentSynthFPS = Double(synthFPSCount) / (now - synthFPSStart)
+            synthFPSStart = now
+            synthFPSCount = 0
+        }
+
+        let cfg = synthConfigLock.withLock { $0 }
+        synthesizer.vorEnabled = cfg.vorEnabled
+        synthesizer.blinkLatchEnabled = cfg.blinkLatchEnabled
+        synthesizer.micPlosiveEnabled = cfg.micPlosiveEnabled
+
+        var headYaw: Float? = nil
+        var headPitch: Float? = nil
+        let headActive = headPoseLock.withLock { $0.active }
+        if headActive, worldTracking.state == .running,
+           let anchor = worldTracking.queryDeviceAnchor(atTimestamp: now) {
+            let m = anchor.originFromAnchorTransform
+            let fwd = SIMD3<Float>(-m.columns.2.x, -m.columns.2.y, -m.columns.2.z)
+            let horizLen = max(0.001, hypot(fwd.x, fwd.z))
+            let yaw = atan2(fwd.x, -fwd.z) * (180.0 / Float.pi)
+            let pitch = atan2(fwd.y, horizLen) * (180.0 / Float.pi)
+            headYaw = yaw
+            headPitch = pitch
+            headPoseLock.withLock {
+                $0.yawDeg = yaw
+                $0.pitchDeg = pitch
+            }
+        }
+
+        let mic = micMonitor.pollFor90HzTick()
+        captureEngine.setMicSilent(mic.isSilent)
+
+        let obs: Observation30Hz
+        let isFresh: Bool
+        if cfg.syntheticDemo {
+            if now - lastSyntheticObsTick >= (1.0 / 30.0) {
+                lastSyntheticObsTick = now
+                syntheticPhaseTime += (1.0 / 30.0)
+                obs = Self.makeSyntheticObservation(t: syntheticPhaseTime, now: now, frame: synthTickCount / 3)
+                isFresh = true
+            } else {
+                obs = .empty
+                isFresh = false
+            }
+        } else {
+            let consumed = tripleBuffer.consume()
+            obs = consumed.value
+            isFresh = consumed.isFresh
+        }
+
+        let frame = synthesizer.step(
+            observation: obs,
+            isFreshObservation: isFresh,
+            now: now,
+            headYawDeg: headYaw,
+            headPitchDeg: headPitch,
+            micPlosiveTriggered: mic.plosiveTriggered
+        )
+
+        udpClient.sendFrame(flags: frame.flags, ueWeights: frame.ueWeights)
+
+        // Emit throttled UI snapshot at ~15 Hz (every 6th tick)
+        if synthTickCount % 6 == 0 {
+            let headInfo = headPoseLock.withLock { $0 }
+            let snap = UITelemetrySnapshot(
+                capture: captureEngine.currentDiagnostics(),
+                aneAudit: aneTracker.audit,
+                aneLastMs: aneTracker.lastLatencyMs,
+                aneP50Ms: aneTracker.p50LatencyMs,
+                aneP95Ms: aneTracker.p95LatencyMs,
+                aneInferenceCount: aneTracker.inferenceCount,
+                udp: udpClient.currentStats(),
+                synthFPS: currentSynthFPS,
+                frame: frame,
+                headTrackingActive: headInfo.active,
+                headYawDeg: headInfo.yawDeg,
+                headPitchDeg: headInfo.pitchDeg,
+                micRMS: mic.rms,
+                micRunning: mic.running,
+                immersiveProbeOpen: cfg.immersiveOpen,
+                topExpressions: Self.extractTopExpressions(from: frame.ueWeights)
+            )
+            latestSnapshotLock.withLock { $0 = snap }
+            onTelemetrySnapshot?(snap)
+        }
+    }
+
+    private static func makeSyntheticObservation(t: TimeInterval, now: TimeInterval, frame: UInt64) -> Observation30Hz {
+        var obs = Observation30Hz.empty
+        obs.captureTimestamp = now
+        obs.frameIndex = frame
+        obs.flags = [.faceValid, .eyesValid]
+
+        let stepSlot = Int(t / 1.4) % 5
+        let targets: [(Float, Float)] = [(0, 0), (18, 6), (-20, 4), (12, -10), (-14, -6)]
+        let (baseYaw, basePitch) = targets[stepSlot]
+
+        let blinkCycle = t.truncatingRemainder(dividingBy: 3.5)
+        let isBlinking = blinkCycle > 3.22 && blinkCycle < 3.40
+        let preBlinkArtifact: Float = (blinkCycle > 3.19 && blinkCycle < 3.40) ? -15.0 : 0.0
+
+        obs.yawRightDeg = baseYaw - 1.5
+        obs.yawLeftDeg = baseYaw + 1.5
+        obs.pitchRightDeg = basePitch + preBlinkArtifact
+        obs.pitchLeftDeg = basePitch + preBlinkArtifact
+        obs.blinkProbRight = isBlinking ? 0.92 : 0.04
+        obs.blinkProbLeft = isBlinking ? 0.92 : 0.04
+        obs.rawEyeClosedRight = isBlinking ? 0.95 : 0.05
+        obs.rawEyeClosedLeft = isBlinking ? 0.95 : 0.05
+        obs.gazeVariance = SIMD2<Float>(0.25, 0.25)
+
+        var ue = Array(repeating: Float(0), count: UEKey.payloadCount)
+        let smile = Float(max(0, sin(t * 1.1))) * 0.78
+        let jaw = Float(max(0, sin(t * 2.3))) * 0.55
+        let brow = Float(max(0, sin(t * 0.8 + 1.0))) * 0.65
+        let pucker = Float(max(0, sin(t * 1.5 + 2.2))) * 0.50
+
+        ue[UEKey.mouthCornerPullRight.rawValue] = smile
+        ue[UEKey.mouthCornerPullLeft.rawValue] = smile
+        ue[UEKey.cheekSquintRight.rawValue] = smile * 0.55
+        ue[UEKey.cheekSquintLeft.rawValue] = smile * 0.55
+        ue[UEKey.jawOpen.rawValue] = jaw
+        ue[UEKey.browInnerUpRight.rawValue] = brow
+        ue[UEKey.browInnerUpLeft.rawValue] = brow
+        ue[UEKey.browOuterUpRight.rawValue] = brow * 0.7
+        ue[UEKey.browOuterUpLeft.rawValue] = brow * 0.7
+        ue[UEKey.lipPuckerUpperRight.rawValue] = pucker
+        ue[UEKey.lipPuckerUpperLeft.rawValue] = pucker
+        ue[UEKey.lipPuckerLowerRight.rawValue] = pucker
+        ue[UEKey.lipPuckerLowerLeft.rawValue] = pucker
+        obs.directUEOverrides = ue
+        return obs
+    }
+
+    private static func extractTopExpressions(from weights: [Float]) -> [(name: String, value: Float)] {
+        let tracked: [UEKey] = [
+            .eyeClosedRight, .eyeClosedLeft,
+            .jawOpen, .mouthClosed,
+            .mouthCornerPullRight, .mouthCornerPullLeft,
+            .browInnerUpRight, .browOuterUpRight, .browLowererRight,
+            .cheekSquintRight, .lipPuckerUpperRight, .lipFunnelUpperRight,
+            .mouthFrownRight, .mouthPressRight
+        ]
+        return tracked.map { ($0.displayName, $0.rawValue < weights.count ? weights[$0.rawValue] : 0) }
+            .sorted { $0.value > $1.value }
+            .prefix(8)
+            .map { $0 }
+    }
+}
+
+/// Main-actor UI state bridge observing the 15 Hz snapshots from `TrackingPipelineRuntime`.
+@MainActor
+public final class TrackingCoordinator: ObservableObject {
+    @Published public var trackingEnabled: Bool = false
+    @Published public var syntheticDemoMode: Bool = false
+    @Published public var udpEnabled: Bool = false
+    @Published public var targetHost: String = "192.168.1.99"
+    @Published public var targetPortText: String = "9095"
+    @Published public var mirrorHorizontal: Bool = true
+    @Published public var runANEBenchmark: Bool = true
+    @Published public var idleGateEnabled: Bool = true
+    @Published public var vorLockEnabled: Bool = true
+    @Published public var blinkLatchEnabled: Bool = true
+    @Published public var micPlosiveEnabled: Bool = false
+    @Published public var immersiveProbeOpen: Bool = false
+
+    @Published public var telemetry = UITelemetrySnapshot()
+    @Published public var previewImage: CGImage? = nil
+
+    private let runtime = TrackingPipelineRuntime()
+
+    public init() {
+        runtime.captureEngine.onPreviewImage = { [weak self] cgImage in
+            Task { @MainActor [weak self] in
+                self?.previewImage = cgImage
+            }
+        }
+        runtime.onTelemetrySnapshot = { [weak self] snap in
+            Task { @MainActor [weak self] in
+                self?.telemetry = snap
+            }
+        }
+        runtime.start90HzLoop()
+        Task {
+            let audit = await runtime.aneTracker.loadAndAudit()
+            self.telemetry.aneAudit = audit
+        }
+    }
+
+    public func toggleTracking(_ enabled: Bool) {
+        trackingEnabled = enabled
+        if enabled {
+            applyCaptureSettings()
+            runtime.captureEngine.start()
+        } else {
+            runtime.captureEngine.stop()
+            previewImage = nil
+        }
+    }
+
+    public func toggleSyntheticDemo(_ enabled: Bool) {
+        syntheticDemoMode = enabled
+        runtime.setSyntheticDemo(enabled)
+    }
+
+    public func applyUDPSettings() {
+        let port = UInt16(targetPortText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 9095
+        let host = targetHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        runtime.configureUDP(host: host, port: port, enabled: udpEnabled)
+    }
+
+    public func toggleUDP(_ enabled: Bool) {
+        udpEnabled = enabled
+        applyUDPSettings()
+    }
+
+    public func applyCaptureSettings() {
+        runtime.captureEngine.setMirrorHorizontal(mirrorHorizontal)
+        runtime.captureEngine.setRunANEBenchmark(runANEBenchmark)
+        runtime.captureEngine.setEnableIdleGate(idleGateEnabled)
+    }
+
+    public func applySynthSettings() {
+        runtime.setSynthFlags(
+            vor: vorLockEnabled,
+            blinkLatch: blinkLatchEnabled,
+            micPlosive: micPlosiveEnabled
+        )
+    }
+
+    public func toggleMicPlosive(_ enabled: Bool) {
+        micPlosiveEnabled = enabled
+        applySynthSettings()
+        runtime.setMicRunning(enabled)
+    }
+
+    public func triggerManualBlinkTest() {
+        runtime.injectManualBlink()
+    }
+
+    public func startWorldTrackingForImmersive() async {
+        immersiveProbeOpen = true
+        await runtime.startWorldTracking()
+    }
+
+    public func stopWorldTrackingForImmersive() {
+        immersiveProbeOpen = false
+        runtime.stopWorldTracking()
+    }
+}
