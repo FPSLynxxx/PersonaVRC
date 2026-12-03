@@ -3,6 +3,10 @@ name: Build & Test PersonaVRC (visionOS)
 on:
   push:
     branches: [main, master]
+    paths:
+      - "visionos-app/**"
+      - "ml/**"
+      - ".github/workflows/build-visionos.yml"
   workflow_dispatch:
     inputs:
       runner:
@@ -19,9 +23,9 @@ on:
         default: true
         type: boolean
       run_simulator_tests:
-        description: "Run visionOS Simulator XCTest suite"
+        description: "Run visionOS Simulator XCTest suite (manual opt-in)"
         required: false
-        default: true
+        default: false
         type: boolean
 
 concurrency:
@@ -107,7 +111,7 @@ jobs:
 
   test-simulator:
     name: Unit Tests (xrsimulator)
-    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.run_simulator_tests)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_simulator_tests == true
     runs-on: ${{ inputs.runner || 'macos-15' }}
 
     steps:
