@@ -48,6 +48,7 @@ public sealed class PersonaVRCTrackingModule : ExtTrackingModule
     private ushort _lastFlags;
     private bool _hasValidFrame;
     private long _lastPacketTimestamp;
+    private long _lastValidFaceTimestamp;
     private long _lastStatsLogTimestamp;
     private ulong _statsWindowPackets;
 
@@ -77,7 +78,9 @@ public sealed class PersonaVRCTrackingModule : ExtTrackingModule
             _receivedPackets = 0;
             _droppedPackets = 0;
             _statsWindowPackets = 0;
-            _lastStatsLogTimestamp = Stopwatch.GetTimestamp();
+            var now = Stopwatch.GetTimestamp();
+            _lastStatsLogTimestamp = now;
+            _lastValidFaceTimestamp = now;
 
             Status = ModuleState.Active;
             Logger.LogInformation(
@@ -109,7 +112,20 @@ public sealed class PersonaVRCTrackingModule : ExtTrackingModule
         if (gotFreshPacket)
         {
             _lastPacketTimestamp = nowTicks;
-            ApplyPayloadToUnifiedTracking(_lastPayload, _lastFlags, decayScale: 1.0f);
+            var faceValid = (_lastFlags & FlagFaceValid) != 0 || !_hasSequence;
+            if (faceValid)
+            {
+                _lastValidFaceTimestamp = nowTicks;
+                ApplyPayloadToUnifiedTracking(_lastPayload, _lastFlags, lowerDecayScale: 1.0f, fullNeutralScale: 1.0f);
+            }
+            else
+            {
+                // Headset lifted or face occluded while packets still arrive -> smoothly return to relaxed eyes-open neutral!
+                var occludedMs = Stopwatch.GetElapsedTime(_lastValidFaceTimestamp, nowTicks).TotalMilliseconds;
+                var fullDecayT = Math.Clamp((occludedMs - 200.0) / 1000.0, 0.0, 1.0);
+                var scale = (float)(1.0 - fullDecayT);
+                ApplyPayloadToUnifiedTracking(_lastPayload, _lastFlags, lowerDecayScale: scale, fullNeutralScale: scale);
+            }
             LogPeriodicStats(nowTicks);
             return;
         }
@@ -119,17 +135,23 @@ public sealed class PersonaVRCTrackingModule : ExtTrackingModule
             return;
         }
 
-        // Section 6.2.4 Packet Loss Guard: hold 50 ms, then smoothly decay lower-face over 150 ms
+        // Two-stage Packet Loss & Disconnect Guard:
+        //   1) 0..HoldMs (50ms): hold cleanly across brief Wi-Fi jitter
+        //   2) HoldMs..HoldMs+DecayMs (200ms): smoothly decay lower-face mouth/tongue weights
+        //   3) 250ms..1250ms (sustained disconnect / headset off): smoothly return eyes to centered open & brows to 0!
         var elapsedMs = Stopwatch.GetElapsedTime(_lastPacketTimestamp, nowTicks).TotalMilliseconds;
         if (elapsedMs <= _config.HoldMs)
         {
-            ApplyPayloadToUnifiedTracking(_lastPayload, _lastFlags, decayScale: 1.0f);
+            ApplyPayloadToUnifiedTracking(_lastPayload, _lastFlags, lowerDecayScale: 1.0f, fullNeutralScale: 1.0f);
         }
         else
         {
-            var decayT = Math.Clamp((elapsedMs - _config.HoldMs) / Math.Max(1.0, _config.DecayMs), 0.0, 1.0);
-            var scale = (float)(1.0 - decayT);
-            ApplyPayloadToUnifiedTracking(_lastPayload, _lastFlags, decayScale: scale);
+            var lowerT = Math.Clamp((elapsedMs - _config.HoldMs) / Math.Max(1.0, _config.DecayMs), 0.0, 1.0);
+            var lowerScale = (float)(1.0 - lowerT);
+            var fullStartMs = _config.HoldMs + _config.DecayMs + 50.0;
+            var fullT = Math.Clamp((elapsedMs - fullStartMs) / 1000.0, 0.0, 1.0);
+            var fullScale = (float)(1.0 - fullT);
+            ApplyPayloadToUnifiedTracking(_lastPayload, _lastFlags, lowerDecayScale: lowerScale, fullNeutralScale: fullScale);
         }
     }
 
@@ -249,14 +271,14 @@ public sealed class PersonaVRCTrackingModule : ExtTrackingModule
         return diff > 0 && diff < 0x8000_0000u;
     }
 
-    internal void ApplyPayloadToUnifiedTracking(ReadOnlySpan<byte> payload, ushort flags, float decayScale)
+    internal void ApplyPayloadToUnifiedTracking(ReadOnlySpan<byte> payload, ushort flags, float lowerDecayScale, float fullNeutralScale = 1.0f)
     {
         const float Inv255 = 1.0f / 255.0f;
 
         if (_eyeEnabled)
         {
             var eyesValid = (flags & FlagEyesValid) != 0 || !_hasSequence;
-            if (eyesValid)
+            if (eyesValid || fullNeutralScale < 0.999f)
             {
                 var xSign = _config.InvertEyeX ? -1.0f : 1.0f;
                 var ySign = _config.InvertEyeY ? -1.0f : 1.0f;
@@ -264,14 +286,17 @@ public sealed class PersonaVRCTrackingModule : ExtTrackingModule
                 // Appendix A bytes 0..7:
                 // Right eye: Out=0 (+X), In=1 (-X), Up=2 (+Y), Down=3 (-Y)
                 // Left eye:  Out=4 (-X), In=5 (+X), Up=6 (+Y), Down=7 (-Y)
-                var rightX = Math.Clamp((payload[0] - payload[1]) * Inv255 * xSign, -1.0f, 1.0f);
-                var rightY = Math.Clamp((payload[2] - payload[3]) * Inv255 * ySign, -1.0f, 1.0f);
-                var leftX = Math.Clamp((payload[5] - payload[4]) * Inv255 * xSign, -1.0f, 1.0f);
-                var leftY = Math.Clamp((payload[6] - payload[7]) * Inv255 * ySign, -1.0f, 1.0f);
+                var rightX = Math.Clamp((payload[0] - payload[1]) * Inv255 * xSign, -1.0f, 1.0f) * fullNeutralScale;
+                var rightY = Math.Clamp((payload[2] - payload[3]) * Inv255 * ySign, -1.0f, 1.0f) * fullNeutralScale;
+                var leftX = Math.Clamp((payload[5] - payload[4]) * Inv255 * xSign, -1.0f, 1.0f) * fullNeutralScale;
+                var leftY = Math.Clamp((payload[6] - payload[7]) * Inv255 * ySign, -1.0f, 1.0f) * fullNeutralScale;
 
                 // Appendix A bytes 8..9: EyeClosedRight, EyeClosedLeft -> VRCFT Openness = 1 - Closed
-                var rightOpen = Math.Clamp(1.0f - (payload[8] * Inv255), 0.0f, 1.0f);
-                var leftOpen = Math.Clamp(1.0f - (payload[9] * Inv255), 0.0f, 1.0f);
+                // On sustained disconnect, decay closedness toward 0 so avatar gently opens eyes instead of freezing mid-blink!
+                var rightClosed = (payload[8] * Inv255) * fullNeutralScale;
+                var leftClosed = (payload[9] * Inv255) * fullNeutralScale;
+                var rightOpen = Math.Clamp(1.0f - rightClosed, 0.0f, 1.0f);
+                var leftOpen = Math.Clamp(1.0f - leftClosed, 0.0f, 1.0f);
 
                 UnifiedTracking.Data.Eye.Right.Gaze = new Vector2(rightX, rightY);
                 UnifiedTracking.Data.Eye.Right.Openness = rightOpen;
@@ -291,10 +316,15 @@ public sealed class PersonaVRCTrackingModule : ExtTrackingModule
                 var payloadIndex = ExpressionsOffset + i;
                 var weight = payload[payloadIndex] * Inv255;
 
-                // Apply smooth lower-face/mouth/tongue decay (bytes 30..90) during Wi-Fi link dropouts
-                if (decayScale < 0.999f && payloadIndex >= 30 && payloadIndex <= 90)
+                // Fast lower-face/mouth/tongue decay during brief Wi-Fi dropouts,
+                // plus full upper-face/brow neutral return during sustained disconnect / headset removal!
+                if (payloadIndex >= 30 && payloadIndex <= 97)
                 {
-                    weight *= decayScale;
+                    weight *= Math.Min(lowerDecayScale, fullNeutralScale);
+                }
+                else if (fullNeutralScale < 0.999f)
+                {
+                    weight *= fullNeutralScale;
                 }
 
                 shapes[i].Weight = Math.Clamp(weight, 0.0f, 1.0f);

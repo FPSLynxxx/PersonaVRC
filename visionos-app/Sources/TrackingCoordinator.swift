@@ -331,8 +331,11 @@ public final class TrackingCoordinator: ObservableObject {
     @Published public var mouthGain: Float = 1.25
     @Published public var eyeGain: Float = 1.25
     @Published public var symmetryAssist: SymmetryAssistLevel = .balanced
+    @Published public var activePreset: AvatarPreset = .balanced
     @Published public var activeWizardStep: CalibrationStep? = nil
     @Published public var wizardGazeOnlyMode: Bool = false
+    @Published public var wizardSingleStepMode: Bool = false
+    @Published public var showStepPicker: Bool = false
     @Published public var wizardCountdown: Int = 0
     @Published public var wizardCapturing: Bool = false
     @Published public var quickNeutralCountdown: Int = 0
@@ -364,7 +367,9 @@ public final class TrackingCoordinator: ObservableObject {
                 self.hasCustomCalibration = true
                 AudioServicesPlaySystemSound(1114) // Crisp completion chime (eyes-closed friendly!)
                 let nextStep: CalibrationStep?
-                if self.wizardGazeOnlyMode {
+                if self.wizardSingleStepMode {
+                    nextStep = nil
+                } else if self.wizardGazeOnlyMode {
                     let steps = CalibrationStep.gazeOnlySteps
                     if let idx = steps.firstIndex(of: completed), idx + 1 < steps.count {
                         nextStep = steps[idx + 1]
@@ -380,6 +385,7 @@ public final class TrackingCoordinator: ObservableObject {
                 } else {
                     self.activeWizardStep = nil
                     self.wizardGazeOnlyMode = false
+                    self.wizardSingleStepMode = false
                     self.wizardCountdown = 0
                 }
             }
@@ -461,10 +467,12 @@ public final class TrackingCoordinator: ObservableObject {
     public func startCalibrationWizard() {
         quickNeutralTask?.cancel()
         quickNeutralCountdown = 0
+        showStepPicker = false
         if !trackingEnabled {
             toggleTracking(true)
         }
         wizardGazeOnlyMode = false
+        wizardSingleStepMode = false
         wizardCapturing = false
         activeWizardStep = .neutral
         scheduleAutoCountdown(for: .neutral)
@@ -473,13 +481,37 @@ public final class TrackingCoordinator: ObservableObject {
     public func startGazeCalibrationWizard() {
         quickNeutralTask?.cancel()
         quickNeutralCountdown = 0
+        showStepPicker = false
         if !trackingEnabled {
             toggleTracking(true)
         }
         wizardGazeOnlyMode = true
+        wizardSingleStepMode = false
         wizardCapturing = false
         activeWizardStep = .neutral
         scheduleAutoCountdown(for: .neutral)
+    }
+
+    public func startSingleStepCalibration(_ step: CalibrationStep) {
+        quickNeutralTask?.cancel()
+        quickNeutralCountdown = 0
+        showStepPicker = false
+        if !trackingEnabled {
+            toggleTracking(true)
+        }
+        wizardGazeOnlyMode = false
+        wizardSingleStepMode = true
+        wizardCapturing = false
+        activeWizardStep = step
+        scheduleAutoCountdown(for: step)
+    }
+
+    public func cycleAvatarPreset() {
+        activePreset = activePreset.next()
+        eyeGain = activePreset.eyeGain
+        mouthGain = activePreset.mouthGain
+        symmetryAssist = activePreset.symmetry
+        applyCaptureSettings()
     }
 
     private func scheduleAutoCountdown(for step: CalibrationStep) {
@@ -508,7 +540,9 @@ public final class TrackingCoordinator: ObservableObject {
         wizardCapturing = false
         wizardCountdown = 0
         let nextStep: CalibrationStep?
-        if wizardGazeOnlyMode, let cur = activeWizardStep {
+        if wizardSingleStepMode {
+            nextStep = nil
+        } else if wizardGazeOnlyMode, let cur = activeWizardStep {
             let steps = CalibrationStep.gazeOnlySteps
             if let idx = steps.firstIndex(of: cur), idx + 1 < steps.count {
                 nextStep = steps[idx + 1]
@@ -524,6 +558,7 @@ public final class TrackingCoordinator: ObservableObject {
         } else {
             activeWizardStep = nil
             wizardGazeOnlyMode = false
+            wizardSingleStepMode = false
         }
     }
 
@@ -535,6 +570,8 @@ public final class TrackingCoordinator: ObservableObject {
         wizardCountdown = 0
         quickNeutralCountdown = 0
         wizardGazeOnlyMode = false
+        wizardSingleStepMode = false
+        showStepPicker = false
         activeWizardStep = nil
     }
 
@@ -551,6 +588,7 @@ public final class TrackingCoordinator: ObservableObject {
         perEyeGazeEnabled = true
         biteCancelEnabled = true
         showDebugPanel = true
+        activePreset = .balanced
         mouthGain = 1.25
         eyeGain = 1.25
         symmetryAssist = .balanced

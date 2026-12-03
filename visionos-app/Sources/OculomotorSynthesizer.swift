@@ -373,10 +373,26 @@ public final class OculomotorSynthesizer {
         let finalPL: Float
         let convDeg: Float
         if perEyeGazeEnabled {
-            finalYR = max(-maxGazeDegrees, min(maxGazeDegrees, currentGazeRight.x))
-            finalPR = max(-maxGazeDegrees, min(maxGazeDegrees, currentGazeRight.y))
-            finalYL = max(-maxGazeDegrees, min(maxGazeDegrees, currentGazeLeft.x))
-            finalPL = max(-maxGazeDegrees, min(maxGazeDegrees, currentGazeLeft.y))
+            var yR = max(-maxGazeDegrees, min(maxGazeDegrees, currentGazeRight.x))
+            var yL = max(-maxGazeDegrees, min(maxGazeDegrees, currentGazeLeft.x))
+            let pR = max(-maxGazeDegrees, min(maxGazeDegrees, currentGazeRight.y))
+            let pL = max(-maxGazeDegrees, min(maxGazeDegrees, currentGazeLeft.y))
+            // Allow genuine inward convergence (cross-eyes up to +25 deg) & independent pitch,
+            // while softly capping outward divergence (wall-eyes) to -3.0 deg so 1-frame glitches stay natural!
+            let rawConv = yL - yR
+            if rawConv < -3.0 {
+                let excess = (-3.0 - rawConv) * 0.5
+                yL += excess
+                yR -= excess
+            } else if rawConv > 25.0 {
+                let excess = (rawConv - 25.0) * 0.5
+                yL -= excess
+                yR += excess
+            }
+            finalYR = max(-maxGazeDegrees, min(maxGazeDegrees, yR))
+            finalPR = pR
+            finalYL = max(-maxGazeDegrees, min(maxGazeDegrees, yL))
+            finalPL = pL
             convDeg = finalYL - finalYR
         } else {
             let solved = Self.solveBinocularConjugateVergence(

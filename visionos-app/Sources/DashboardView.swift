@@ -76,6 +76,9 @@ public struct DashboardView: View {
 
     private var fullDashboard: some View {
         ZStack {
+            let overlayActive = coordinator.activeWizardStep != nil
+                || coordinator.quickNeutralCountdown > 0
+                || coordinator.showStepPicker
             ScrollView {
                 VStack(spacing: 18) {
                     headerBar
@@ -87,14 +90,16 @@ public struct DashboardView: View {
                 }
                 .padding(24)
             }
-            .opacity((coordinator.activeWizardStep != nil || coordinator.quickNeutralCountdown > 0) ? 0.22 : 1.0)
-            .allowsHitTesting(coordinator.activeWizardStep == nil && coordinator.quickNeutralCountdown == 0)
+            .opacity(overlayActive ? 0.22 : 1.0)
+            .allowsHitTesting(!overlayActive)
 
-            // Dead-center hands-free calibration overlay aligned to the exact `.cameraAnchor` center!
+            // Dead-center / directional hands-free calibration overlay or single-step tweak picker!
             if let step = coordinator.activeWizardStep {
                 centeredCalibrationOverlay(step: step)
             } else if coordinator.quickNeutralCountdown > 0 {
                 quickNeutralOverlay(seconds: coordinator.quickNeutralCountdown)
+            } else if coordinator.showStepPicker {
+                stepPickerOverlay
             }
         }
         .frame(minWidth: 1020, minHeight: 700)
@@ -114,7 +119,62 @@ public struct DashboardView: View {
         .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
     }
 
+    private var stepPickerOverlay: some View {
+        let cols = [
+            GridItem(.flexible(), spacing: 12),
+            GridItem(.flexible(), spacing: 12),
+            GridItem(.flexible(), spacing: 12)
+        ]
+        return VStack(spacing: 18) {
+            HStack {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Tweak Single Calibration Step")
+                        .font(.title2.bold())
+                        .foregroundStyle(Color.mint)
+                    Text("Tap any pose to recalibrate just that one expression hands-free (3s).")
+                        .font(.subheadline)
+                        .foregroundStyle(Color.secondary)
+                }
+                Spacer()
+                Button {
+                    coordinator.showStepPicker = false
+                } label: {
+                    Label("Close", systemImage: "xmark")
+                        .frame(minWidth: 100, minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .tint(Color.red)
+                .buttonBorderShape(.capsule)
+                .contentShape(Capsule())
+                .hoverEffect(.highlight)
+            }
+
+            LazyVGrid(columns: cols, spacing: 12) {
+                ForEach(CalibrationStep.allCases, id: \.rawValue) { step in
+                    Button {
+                        coordinator.startSingleStepCalibration(step)
+                    } label: {
+                        Text(step.shortTitle)
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 48)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(step.isFastGazeStep ? Color.cyan : Color.mint)
+                    .buttonBorderShape(.capsule)
+                    .contentShape(Capsule())
+                    .hoverEffect(.highlight)
+                }
+            }
+        }
+        .padding(28)
+        .frame(maxWidth: 740)
+        .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+    }
+
     private func calibrationStepHeading(_ step: CalibrationStep) -> String {
+        if coordinator.wizardSingleStepMode {
+            return "Tweak — \(step.shortTitle)"
+        }
         if coordinator.wizardGazeOnlyMode,
            let idx = CalibrationStep.gazeOnlySteps.firstIndex(of: step) {
             return "Gaze \(idx + 1)/\(CalibrationStep.gazeOnlySteps.count) — \(step.shortTitle)"
@@ -375,16 +435,16 @@ public struct DashboardView: View {
 
                 Divider().opacity(0.25)
 
-                // 2. CheekPuff independent L/R live telemetry
+                // 2. CheekPuff independent L/R live telemetry (contour + buccal shading)
                 HStack(spacing: 8) {
                     Text("Cheeks")
                         .font(.caption.bold().monospaced())
                         .foregroundStyle(Color.cyan)
                         .frame(width: 56, alignment: .leading)
                     Text(String(
-                        format: "R %.2f/%.2f (%+.1f%%)->%.2f | L %.2f/%.2f (%+.1f%%)->%.2f | Gt %.2f",
-                        dbg.cheekHalfR, dbg.cheekBaseR, dbg.cheekExpandRPct, dbg.cheekPuffR,
-                        dbg.cheekHalfL, dbg.cheekBaseL, dbg.cheekExpandLPct, dbg.cheekPuffL,
+                        format: "R(%+.1f%% sh%+.2f)->%.2f | L(%+.1f%% sh%+.2f)->%.2f | Gt %.2f",
+                        dbg.cheekExpandRPct, dbg.cheekShadeDeltaR, dbg.cheekPuffR,
+                        dbg.cheekExpandLPct, dbg.cheekShadeDeltaL, dbg.cheekPuffL,
                         dbg.cheekGate
                     ))
                     .font(.caption2.monospacedDigit())
@@ -426,7 +486,7 @@ public struct DashboardView: View {
 
                 Divider().opacity(0.25)
 
-                // 4. Per-Eye Gaze calibration & raw deltas
+                // 4. Per-Eye Gaze calibration, raw deltas & Down->X inward coupling
                 HStack(spacing: 8) {
                     Text("Gaze")
                         .font(.caption.bold().monospaced())
@@ -435,9 +495,10 @@ public struct DashboardView: View {
                     Text(
                         "\(coordinator.perEyeGazeEnabled ? "PerEye" : "Conj") Cal:\(dbg.gazeCalibrated ? "YES" : "DEF") | "
                         + String(
-                            format: "R(%+.2f,%+.2f)[%.2f,%.2f] L(%+.2f,%+.2f)[%.2f,%.2f]",
-                            dbg.rawPupilDXRight, dbg.rawPupilDYRight, dbg.calSpanXRight, dbg.calSpanYRight,
-                            dbg.rawPupilDXLeft, dbg.rawPupilDYLeft, dbg.calSpanXLeft, dbg.calSpanYLeft
+                            format: "R(%+.2f,%+.2f) L(%+.2f,%+.2f) DnX(%+.2f,%+.2f)",
+                            dbg.rawPupilDXRight, dbg.rawPupilDYRight,
+                            dbg.rawPupilDXLeft, dbg.rawPupilDYLeft,
+                            dbg.downCrossXRight, dbg.downCrossXLeft
                         )
                     )
                     .font(.caption2.monospacedDigit())
@@ -514,9 +575,25 @@ public struct DashboardView: View {
                 Label("Loop A: Persona Virtual Camera", systemImage: "video.fill")
                     .font(.headline)
                 Spacer()
-                Text(cap.cameraName)
-                    .font(.caption)
-                    .foregroundStyle(Color.secondary)
+                if cap.faceDetected && cap.debug.pitchDriftWarning {
+                    Button {
+                        coordinator.calibrateNeutralFace()
+                    } label: {
+                        Text("Pitch Drift — Neutral")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color.orange)
+                    .buttonBorderShape(.capsule)
+                    .contentShape(Capsule())
+                    .hoverEffect(.highlight)
+                } else {
+                    Text(cap.cameraName)
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                }
             }
 
             HStack(spacing: 16) {
@@ -787,10 +864,10 @@ public struct DashboardView: View {
                     coordinator.startCalibrationWizard()
                 } label: {
                     Label(
-                        coordinator.hasCustomCalibration ? "Calibrate (13)" : "Calibrate Face",
+                        coordinator.hasCustomCalibration ? "Calibrate (14)" : "Calibrate Face",
                         systemImage: "slider.horizontal.3"
                     )
-                    .frame(minWidth: 162, minHeight: 48)
+                    .frame(minWidth: 156, minHeight: 48)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(Color.mint)
@@ -802,7 +879,7 @@ public struct DashboardView: View {
                     coordinator.startGazeCalibrationWizard()
                 } label: {
                     Label("Gaze Cal", systemImage: "eye.trianglebadge.exclamationmark")
-                        .frame(minWidth: 130, minHeight: 48)
+                        .frame(minWidth: 120, minHeight: 48)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(Color.cyan)
@@ -811,10 +888,22 @@ public struct DashboardView: View {
                 .hoverEffect(.highlight)
 
                 Button {
+                    coordinator.showStepPicker = true
+                } label: {
+                    Label("Tweak", systemImage: "wrench.and.screwdriver")
+                        .frame(minWidth: 108, minHeight: 48)
+                }
+                .buttonStyle(.bordered)
+                .tint(Color.mint)
+                .buttonBorderShape(.capsule)
+                .contentShape(Capsule())
+                .hoverEffect(.highlight)
+
+                Button {
                     coordinator.calibrateNeutralFace()
                 } label: {
                     Label("Neutral", systemImage: "face.dashed")
-                        .frame(minWidth: 118, minHeight: 48)
+                        .frame(minWidth: 108, minHeight: 48)
                 }
                 .buttonStyle(.bordered)
                 .buttonBorderShape(.capsule)
@@ -825,7 +914,7 @@ public struct DashboardView: View {
                     coordinator.resetAllToDefaults()
                 } label: {
                     Label("Reset", systemImage: "arrow.counterclockwise")
-                        .frame(minWidth: 108, minHeight: 48)
+                        .frame(minWidth: 96, minHeight: 48)
                 }
                 .buttonStyle(.bordered)
                 .tint(Color.orange)
@@ -883,6 +972,21 @@ public struct DashboardView: View {
                 coordinator.applyCaptureSettings()
             }
             togglePill("Debug", isOn: $coordinator.showDebugPanel) {}
+
+            Button {
+                coordinator.cycleAvatarPreset()
+            } label: {
+                Text(coordinator.activePreset.rawValue)
+                    .font(.caption.bold())
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+            }
+            .buttonStyle(.bordered)
+            .tint(Color.indigo)
+            .buttonBorderShape(.capsule)
+            .contentShape(Capsule())
+            .hoverEffect(.highlight)
 
             Button {
                 coordinator.symmetryAssist = coordinator.symmetryAssist.next()

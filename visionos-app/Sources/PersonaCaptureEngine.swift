@@ -31,6 +31,8 @@ public struct ExpressionDebugTelemetry: Sendable {
     public var cheekHalfL: Float = 0.81
     public var cheekBaseL: Float = 0.81
     public var cheekExpandLPct: Float = 0
+    public var cheekShadeDeltaR: Float = 0
+    public var cheekShadeDeltaL: Float = 0
     public var cheekGate: Float = 1.0
     public var cheekPuffR: Float = 0
     public var cheekPuffL: Float = 0
@@ -58,6 +60,9 @@ public struct ExpressionDebugTelemetry: Sendable {
     public var calSpanXLeft: Float = 1.10
     public var calSpanYRight: Float = 0.84
     public var calSpanYLeft: Float = 0.84
+    public var downCrossXRight: Float = 0
+    public var downCrossXLeft: Float = 0
+    public var pitchDriftWarning: Bool = false
 }
 
 /// Snapshot of Loop A capture health for the HUD preview.
@@ -671,8 +676,8 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         let headPitchNorm: Float = max(-1.0, min(1.0, (pitchDeltaIOD * 4.0) + (vnPitchRad * 1.4)))
 
         // Analyze eyes with per-eye [closedEAR, openEAR], per-eye neutral pupil X/Y,
-        // per-eye 4-direction extreme gaze calibration multipliers, Duchenne smile->EAR &
-        // brow-furrow->EAR cross-talk compensation, and half-lidded gaze pitch damping!
+        // per-eye 4-direction extreme gaze multipliers + Up/Down->X & L/R->Y cross-axis decoupling +
+        // center fixation micro-deadzone + Duchenne/brow/down-gaze EAR decoupling!
         var rightEyeMetrics = analyzeEyeIOD(
             contour: rEyeU,
             pupil: rPupilU,
@@ -684,6 +689,10 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             calLeftDX: profile.gazeLeftDeltaXRight,
             calUpDY: profile.gazeUpDeltaYRight,
             calDownDY: profile.gazeDownDeltaYRight,
+            calUpCrossX: profile.gazeUpCrossXRight,
+            calDownCrossX: profile.gazeDownCrossXRight,
+            calRightCrossY: profile.gazeRightCrossYRight,
+            calLeftCrossY: profile.gazeLeftCrossYRight,
             downGazeEARFactor: profile.downGazeEARFactorRight,
             gazeCalibrated: profile.gazeCalibrated,
             headPitchNorm: headPitchNorm,
@@ -702,6 +711,10 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             calLeftDX: profile.gazeLeftDeltaXLeft,
             calUpDY: profile.gazeUpDeltaYLeft,
             calDownDY: profile.gazeDownDeltaYLeft,
+            calUpCrossX: profile.gazeUpCrossXLeft,
+            calDownCrossX: profile.gazeDownCrossXLeft,
+            calRightCrossY: profile.gazeRightCrossYLeft,
+            calLeftCrossY: profile.gazeLeftCrossYLeft,
             downGazeEARFactor: profile.downGazeEARFactorLeft,
             gazeCalibrated: profile.gazeCalibrated,
             headPitchNorm: headPitchNorm,
@@ -722,11 +735,18 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             lEye: lEyeU
         )
 
-        // Measure live Persona tongue chroma ratio across the mouth interior (used by both live & wizard!)
+        // Measure live Persona tongue chroma ratio + buccal cheek luminance shading ratio!
         let tongueProbe = probeOralCavityTongue(
             pixelBuffer: pixelBuffer,
             outerLipsImg: rawOuterLips,
             innerLipsImg: rawInnerLips,
+            mirrorHorizontal: mirrorHorizontal
+        )
+        let cheekShade = probeCheekShading(
+            pixelBuffer: pixelBuffer,
+            outerLipsImg: rawOuterLips,
+            faceContourImg: toImage(lm.faceContour?.normalizedPoints),
+            noseImg: toImage(lm.nose?.normalizedPoints),
             mirrorHorizontal: mirrorHorizontal
         )
 
@@ -740,12 +760,13 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
                     curNoseTipY: curNoseTipY,
                     rightEye: rightEyeMetrics,
                     leftEye: leftEyeMetrics,
-                    features: rawFeatures
+                    features: rawFeatures,
+                    cheekShade: cheekShade
                 )
             }
         }
 
-        // Guided 9-step per-side Calibration Wizard capture burst
+        // Guided 14-step per-side Calibration Wizard capture burst
         if let step = activeStep {
             absorbWizardSample(
                 step: step,
@@ -754,7 +775,8 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
                 rightEye: rightEyeMetrics,
                 leftEye: leftEyeMetrics,
                 features: rawFeatures,
-                tonguePinkRatio: tongueProbe.pinkRatio
+                tonguePinkRatio: tongueProbe.pinkRatio,
+                cheekShade: cheekShade
             )
         }
 
@@ -842,10 +864,14 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         dbg.calSpanXLeft = abs(profile.gazeRightDeltaXLeft) + abs(profile.gazeLeftDeltaXLeft)
         dbg.calSpanYRight = abs(profile.gazeUpDeltaYRight) + abs(profile.gazeDownDeltaYRight)
         dbg.calSpanYLeft = abs(profile.gazeUpDeltaYLeft) + abs(profile.gazeDownDeltaYLeft)
+        dbg.downCrossXRight = profile.gazeDownCrossXRight
+        dbg.downCrossXLeft = profile.gazeDownCrossXLeft
+        dbg.pitchDriftWarning = abs(livePitchDeg) > 13.0 || abs(pitchDeltaIOD) > 0.14
 
         solveMouthNormalized(
             features: rawFeatures,
             tongueProbe: tongueProbe,
+            cheekShade: cheekShade,
             headPitchNorm: headPitchNorm,
             faceYawRad: vnYawRad,
             gain: mouthGain,
@@ -854,6 +880,11 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             into: &ue,
             debug: &dbg
         )
+        // Decouple JawOpen -> EyeWide so big yawns/laughs never make the avatar bug-eyed!
+        let curJawOpen = ue[UEKey.jawOpen.rawValue]
+        ue[UEKey.eyeWideRight.rawValue] = max(0, ue[UEKey.eyeWideRight.rawValue] - 0.28 * curJawOpen)
+        ue[UEKey.eyeWideLeft.rawValue] = max(0, ue[UEKey.eyeWideLeft.rawValue] - 0.28 * curJawOpen)
+
         diagLock.withLock { $0.debug = dbg }
 
         // Feed Duchenne smile & brow furrow into next frame's EAR decoupling
@@ -900,6 +931,7 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         var leftCornerRelY: Float = 0
         var upperLipDistFromNose: Float = 0.48
         var lowerLipDistFromNose: Float = 0.72
+        var noseMidX: Float = 0
         var mouthCenterOffsetX: Float = 0
         var upperLipBand: Float = 0.10
         var lowerLipBand: Float = 0.12
@@ -926,6 +958,10 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         calLeftDX: Float,
         calUpDY: Float,
         calDownDY: Float,
+        calUpCrossX: Float,
+        calDownCrossX: Float,
+        calRightCrossY: Float,
+        calLeftCrossY: Float,
         downGazeEARFactor: Float,
         gazeCalibrated: Bool,
         headPitchNorm: Float,
@@ -961,28 +997,43 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             let centeredY = rawPupilRelY - basePupilRelY
             let pitchDamp: Float = 1.0 - 0.18 * min(1.0, abs(headPitchNorm))
 
-            // Per-Eye 4-Direction Extreme Calibration Multiplier:
-            // Maps each eye's personal Look-Right, Look-Left, Look-Up, and Look-Down extreme
-            // independently to full +/-32° yaw and +/-28° pitch (sign-proof & asymmetry-proof!).
+            // Per-Eye 4-Direction Extreme Calibration Multiplier + Cross-Axis Decoupling:
+            // 1. Estimate raw axis fractions using this eye's personal calibrated extremes.
+            // 2. Subtract calibrated Up/Down -> X inward convergence drift & L/R -> Y contour tilt drift.
+            // 3. Apply a soft ~1.2 deg center eye-contact micro-deadzone and multiply to full +/-32° / +/-28°.
             let defaultXSpan: Float = gazeCalibrated ? 0.55 : 0.85
             let defaultYSpan: Float = gazeCalibrated ? 0.42 : 0.65
             let rDelta: Float = abs(calRightDX) >= 0.08 ? calRightDX : defaultXSpan
             let lDelta: Float = (abs(calLeftDX) >= 0.08 && (calLeftDX * rDelta < 0)) ? calLeftDX : -rDelta
-            let normYaw: Float
-            if centeredX * rDelta >= 0 {
-                normYaw = min(1.0, abs(centeredX) / max(0.08, abs(rDelta)))
-            } else {
-                normYaw = -min(1.0, abs(centeredX) / max(0.08, abs(lDelta)))
-            }
-
             let uDelta: Float = abs(calUpDY) >= 0.06 ? calUpDY : defaultYSpan
             let dDelta: Float = (abs(calDownDY) >= 0.06 && (calDownDY * uDelta < 0)) ? calDownDY : -uDelta
-            let normPitch: Float
-            if centeredY * uDelta >= 0 {
-                normPitch = min(1.0, abs(centeredY) / max(0.06, abs(uDelta)))
-            } else {
-                normPitch = -min(1.0, abs(centeredY) / max(0.06, abs(dDelta)))
-            }
+
+            let prelimYaw: Float = (centeredX * rDelta >= 0)
+                ? min(1.0, abs(centeredX) / max(0.08, abs(rDelta)))
+                : -min(1.0, abs(centeredX) / max(0.08, abs(lDelta)))
+            let prelimPitch: Float = (centeredY * uDelta >= 0)
+                ? min(1.0, abs(centeredY) / max(0.06, abs(uDelta)))
+                : -min(1.0, abs(centeredY) / max(0.06, abs(dDelta)))
+
+            let crossX: Float = prelimPitch >= 0
+                ? (prelimPitch * max(-0.25, min(0.25, calUpCrossX)))
+                : ((-prelimPitch) * max(-0.25, min(0.25, calDownCrossX)))
+            let crossY: Float = prelimYaw >= 0
+                ? (prelimYaw * max(-0.18, min(0.18, calRightCrossY)))
+                : ((-prelimYaw) * max(-0.18, min(0.18, calLeftCrossY)))
+
+            let decoupledX = centeredX - crossX
+            let decoupledY = centeredY - crossY
+
+            let rawNormYaw: Float = (decoupledX * rDelta >= 0)
+                ? min(1.0, abs(decoupledX) / max(0.08, abs(rDelta)))
+                : -min(1.0, abs(decoupledX) / max(0.08, abs(lDelta)))
+            let rawNormPitch: Float = (decoupledY * uDelta >= 0)
+                ? min(1.0, abs(decoupledY) / max(0.06, abs(uDelta)))
+                : -min(1.0, abs(decoupledY) / max(0.06, abs(dDelta)))
+
+            let normYaw = Self.applySoftSignedDeadzone(rawNormYaw, deadzone: 0.035)
+            let normPitch = Self.applySoftSignedDeadzone(rawNormPitch, deadzone: 0.035)
 
             let maxYawTarget: Float = gazeCalibrated ? 32.0 : 28.0
             let maxPitchTarget: Float = gazeCalibrated ? 28.0 : 24.0
@@ -1088,6 +1139,7 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             f.leftCornerRelY = Float(leftCorner.y) - mouthMidY
             f.upperLipDistFromNose = max(0.05, noseTipY - Float(oMaxY))
             f.lowerLipDistFromNose = max(0.05, noseTipY - Float(oMinY))
+            f.noseMidX = noseMidX
             f.mouthCenterOffsetX = Float((rightCorner.x + leftCorner.x) * 0.5) - noseMidX
 
             // Bundle B: Visible upper & lower vermilion lip band thickness (distinguishes LipSuck vs LipFunnel)
@@ -1111,12 +1163,19 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         return f
     }
 
+    private struct CheekShadeResult {
+        var valid: Bool = false
+        var ratioRight: Float = 1.0
+        var ratioLeft: Float = 1.0
+    }
+
     private func absorbNeutralSample(
         rawEyeLineAngle: Float,
         curNoseTipY: Float,
         rightEye: EyeMetrics,
         leftEye: EyeMetrics,
-        features f: RawFaceFeatures
+        features f: RawFaceFeatures,
+        cheekShade: CheekShadeResult
     ) {
         let a: Float = profile.neutralSampleCount == 0 ? 1.0 : 0.18
         let om = 1.0 - a
@@ -1137,6 +1196,7 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             profile.browGapLeftIOD = profile.browGapLeftIOD * om + f.lBrowMidGap * a
         }
         if f.validMouth {
+            profile.noseMidX = profile.noseMidX * om + f.noseMidX * a
             profile.mouthWidthIOD = profile.mouthWidthIOD * om + f.mouthW * a
             profile.mouthHalfRightIOD = profile.mouthHalfRightIOD * om + f.halfRightW * a
             profile.mouthHalfLeftIOD = profile.mouthHalfLeftIOD * om + f.halfLeftW * a
@@ -1156,6 +1216,10 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             let bandSum = max(0.04, profile.upperLipBandIOD + profile.lowerLipBandIOD)
             profile.restingBiteAsym = max(-0.85, min(0.85, (profile.upperLipBandIOD - profile.lowerLipBandIOD) / bandSum))
         }
+        if cheekShade.valid {
+            profile.cheekShadeBaseRight = profile.cheekShadeBaseRight * om + cheekShade.ratioRight * a
+            profile.cheekShadeBaseLeft = profile.cheekShadeBaseLeft * om + cheekShade.ratioLeft * a
+        }
         profile.neutralSampleCount += 1
     }
 
@@ -1166,7 +1230,8 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         rightEye: EyeMetrics,
         leftEye: EyeMetrics,
         features f: RawFaceFeatures,
-        tonguePinkRatio: Float
+        tonguePinkRatio: Float,
+        cheekShade: CheekShadeResult
     ) {
         let remaining = configLock.withLock { cfg -> Int in
             guard cfg.activeCalibrationStep == step, cfg.calibrationSamplesRemaining > 0 else { return -1 }
@@ -1191,64 +1256,81 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
                 curNoseTipY: curNoseTipY,
                 rightEye: rightEye,
                 leftEye: leftEye,
-                features: f
+                features: f,
+                cheekShade: cheekShade
             )
         case .lookRight:
             if rightEye.valid {
-                let d = rightEye.rawPupilRelX - profile.pupilRelXRight
-                if abs(d) >= 0.08 {
-                    profile.gazeRightDeltaXRight = isFirst ? d : (profile.gazeRightDeltaXRight * om + d * a)
+                let dx = rightEye.rawPupilRelX - profile.pupilRelXRight
+                let cy = max(-0.18, min(0.18, rightEye.rawPupilRelY - profile.pupilRelYRight))
+                if abs(dx) >= 0.08 {
+                    profile.gazeRightDeltaXRight = isFirst ? dx : (profile.gazeRightDeltaXRight * om + dx * a)
                 }
+                profile.gazeRightCrossYRight = isFirst ? cy : (profile.gazeRightCrossYRight * om + cy * a)
             }
             if leftEye.valid {
-                let d = leftEye.rawPupilRelX - profile.pupilRelXLeft
-                if abs(d) >= 0.08 {
-                    profile.gazeRightDeltaXLeft = isFirst ? d : (profile.gazeRightDeltaXLeft * om + d * a)
+                let dx = leftEye.rawPupilRelX - profile.pupilRelXLeft
+                let cy = max(-0.18, min(0.18, leftEye.rawPupilRelY - profile.pupilRelYLeft))
+                if abs(dx) >= 0.08 {
+                    profile.gazeRightDeltaXLeft = isFirst ? dx : (profile.gazeRightDeltaXLeft * om + dx * a)
                 }
+                profile.gazeRightCrossYLeft = isFirst ? cy : (profile.gazeRightCrossYLeft * om + cy * a)
             }
             profile.gazeCalibrated = true
         case .lookLeft:
             if rightEye.valid {
-                let d = rightEye.rawPupilRelX - profile.pupilRelXRight
-                if abs(d) >= 0.08 {
-                    profile.gazeLeftDeltaXRight = isFirst ? d : (profile.gazeLeftDeltaXRight * om + d * a)
+                let dx = rightEye.rawPupilRelX - profile.pupilRelXRight
+                let cy = max(-0.18, min(0.18, rightEye.rawPupilRelY - profile.pupilRelYRight))
+                if abs(dx) >= 0.08 {
+                    profile.gazeLeftDeltaXRight = isFirst ? dx : (profile.gazeLeftDeltaXRight * om + dx * a)
                 }
+                profile.gazeLeftCrossYRight = isFirst ? cy : (profile.gazeLeftCrossYRight * om + cy * a)
             }
             if leftEye.valid {
-                let d = leftEye.rawPupilRelX - profile.pupilRelXLeft
-                if abs(d) >= 0.08 {
-                    profile.gazeLeftDeltaXLeft = isFirst ? d : (profile.gazeLeftDeltaXLeft * om + d * a)
+                let dx = leftEye.rawPupilRelX - profile.pupilRelXLeft
+                let cy = max(-0.18, min(0.18, leftEye.rawPupilRelY - profile.pupilRelYLeft))
+                if abs(dx) >= 0.08 {
+                    profile.gazeLeftDeltaXLeft = isFirst ? dx : (profile.gazeLeftDeltaXLeft * om + dx * a)
                 }
+                profile.gazeLeftCrossYLeft = isFirst ? cy : (profile.gazeLeftCrossYLeft * om + cy * a)
             }
             profile.gazeCalibrated = true
         case .lookUp:
             if rightEye.valid {
-                let d = rightEye.rawPupilRelY - profile.pupilRelYRight
-                if abs(d) >= 0.05 {
-                    profile.gazeUpDeltaYRight = isFirst ? d : (profile.gazeUpDeltaYRight * om + d * a)
+                let dy = rightEye.rawPupilRelY - profile.pupilRelYRight
+                let cx = max(-0.25, min(0.25, rightEye.rawPupilRelX - profile.pupilRelXRight))
+                if abs(dy) >= 0.05 {
+                    profile.gazeUpDeltaYRight = isFirst ? dy : (profile.gazeUpDeltaYRight * om + dy * a)
                 }
+                profile.gazeUpCrossXRight = isFirst ? cx : (profile.gazeUpCrossXRight * om + cx * a)
             }
             if leftEye.valid {
-                let d = leftEye.rawPupilRelY - profile.pupilRelYLeft
-                if abs(d) >= 0.05 {
-                    profile.gazeUpDeltaYLeft = isFirst ? d : (profile.gazeUpDeltaYLeft * om + d * a)
+                let dy = leftEye.rawPupilRelY - profile.pupilRelYLeft
+                let cx = max(-0.25, min(0.25, leftEye.rawPupilRelX - profile.pupilRelXLeft))
+                if abs(dy) >= 0.05 {
+                    profile.gazeUpDeltaYLeft = isFirst ? dy : (profile.gazeUpDeltaYLeft * om + dy * a)
                 }
+                profile.gazeUpCrossXLeft = isFirst ? cx : (profile.gazeUpCrossXLeft * om + cx * a)
             }
             profile.gazeCalibrated = true
         case .lookDown:
             if rightEye.valid {
-                let d = rightEye.rawPupilRelY - profile.pupilRelYRight
-                if abs(d) >= 0.05 {
-                    profile.gazeDownDeltaYRight = isFirst ? d : (profile.gazeDownDeltaYRight * om + d * a)
+                let dy = rightEye.rawPupilRelY - profile.pupilRelYRight
+                let cx = max(-0.25, min(0.25, rightEye.rawPupilRelX - profile.pupilRelXRight))
+                if abs(dy) >= 0.05 {
+                    profile.gazeDownDeltaYRight = isFirst ? dy : (profile.gazeDownDeltaYRight * om + dy * a)
                 }
+                profile.gazeDownCrossXRight = isFirst ? cx : (profile.gazeDownCrossXRight * om + cx * a)
                 let downNarrowR = max(0.10, min(0.42, 1.0 - (rightEye.ear / max(0.14, profile.openEARRight))))
                 profile.downGazeEARFactorRight = isFirst ? downNarrowR : (profile.downGazeEARFactorRight * om + downNarrowR * a)
             }
             if leftEye.valid {
-                let d = leftEye.rawPupilRelY - profile.pupilRelYLeft
-                if abs(d) >= 0.05 {
-                    profile.gazeDownDeltaYLeft = isFirst ? d : (profile.gazeDownDeltaYLeft * om + d * a)
+                let dy = leftEye.rawPupilRelY - profile.pupilRelYLeft
+                let cx = max(-0.25, min(0.25, leftEye.rawPupilRelX - profile.pupilRelXLeft))
+                if abs(dy) >= 0.05 {
+                    profile.gazeDownDeltaYLeft = isFirst ? dy : (profile.gazeDownDeltaYLeft * om + dy * a)
                 }
+                profile.gazeDownCrossXLeft = isFirst ? cx : (profile.gazeDownCrossXLeft * om + cx * a)
                 let downNarrowL = max(0.10, min(0.42, 1.0 - (leftEye.ear / max(0.14, profile.openEARLeft))))
                 profile.downGazeEARFactorLeft = isFirst ? downNarrowL : (profile.downGazeEARFactorLeft * om + downNarrowL * a)
             }
@@ -1320,6 +1402,17 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
                 let narrow = max(0.10, (profile.mouthWidthIOD - f.mouthW) / max(0.15, profile.mouthWidthIOD))
                 profile.puckerNarrowPeak = isFirst ? narrow : max(profile.puckerNarrowPeak * 0.92, narrow)
             }
+        case .cheekPuff:
+            if f.validMouth {
+                let expR = max(0.0, (f.cheekHalfRightIOD - profile.cheekHalfRightIOD) / max(0.30, profile.cheekHalfRightIOD))
+                let expL = max(0.0, (f.cheekHalfLeftIOD - profile.cheekHalfLeftIOD) / max(0.30, profile.cheekHalfLeftIOD))
+                let shR = cheekShade.valid ? max(0.0, cheekShade.ratioRight - profile.cheekShadeBaseRight) : 0.0
+                let shL = cheekShade.valid ? max(0.0, cheekShade.ratioLeft - profile.cheekShadeBaseLeft) : 0.0
+                let sigR = max(0.032, expR + shR * 0.35)
+                let sigL = max(0.032, expL + shL * 0.35)
+                profile.cheekPuffPeakRight = isFirst ? sigR : max(profile.cheekPuffPeakRight * 0.92, sigR)
+                profile.cheekPuffPeakLeft = isFirst ? sigL : max(profile.cheekPuffPeakLeft * 0.92, sigL)
+            }
         }
 
         if remaining == 0 {
@@ -1372,6 +1465,7 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
     private func solveMouthNormalized(
         features f: RawFaceFeatures,
         tongueProbe: TongueProbeResult,
+        cheekShade: CheekShadeResult,
         headPitchNorm: Float,
         faceYawRad: Float,
         gain: Float,
@@ -1397,20 +1491,22 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         let innerDelta = max(0.0, f.innerH - max(0.022, b.innerHeightIOD + restingInnerMargin))
         let outerStretch = max(0.0, f.outerH - b.outerHeightIOD - (0.025 + 0.010 * biteMag))
         let jawPeak = max(0.16, b.jawOpenPeakIOD)
-        let jawOpen = Self.shapeResponse(
+        let rawJawOpen = Self.shapeResponse(
             clamp01(((innerDelta / jawPeak) * 0.85 + (outerStretch / (jawPeak * 1.25)) * 0.30) * gain)
         )
 
-        // 2. JawLeft / JawRight (keep JawForward / JawBackward strictly 0 so resting bite never leaks!)
-        let jawShiftX = f.mouthCenterOffsetX - b.mouthCenterOffsetX
+        // 2. Head-Yaw 2D Perspective Compensation (geometry-exact via noseMidX shift in unrolled IOD space!)
+        // When head turns toward +X, noseMidX shifts +X -> cancels fake JawLeft/Right & fake near-side smirk!
+        let noseShiftX = max(-0.22, min(0.22, f.noseMidX - b.noseMidX))
+        let jawShiftX = (f.mouthCenterOffsetX - b.mouthCenterOffsetX) + noseShiftX * 0.65
         let jawLeft = Self.shapeResponse(clamp01(((jawShiftX - 0.028) / 0.13) * gain))
         let jawRight = Self.shapeResponse(clamp01(((-jawShiftX - 0.028) / 0.13) * gain))
 
-        // 3. Jaw-Coupled Neutral Curve
-        let expectedMouthW = b.mouthWidthIOD * (1.0 - 0.14 * jawOpen)
-        let expectedHalfR = b.mouthHalfRightIOD * (1.0 - 0.14 * jawOpen)
-        let expectedHalfL = b.mouthHalfLeftIOD * (1.0 - 0.14 * jawOpen)
-        let expectedCornerDrop = 0.028 * jawOpen
+        // 3. Jaw-Coupled + Head-Yaw Compensated Neutral Curve
+        let expectedMouthW = b.mouthWidthIOD * (1.0 - 0.14 * rawJawOpen)
+        let expectedHalfR = max(0.12, b.mouthHalfRightIOD * (1.0 - 0.14 * rawJawOpen) + noseShiftX * 0.52)
+        let expectedHalfL = max(0.12, b.mouthHalfLeftIOD * (1.0 - 0.14 * rawJawOpen) - noseShiftX * 0.52)
+        let expectedCornerDrop = 0.028 * rawJawOpen
 
         // 4. Per-Side Normalized Smile (Closed-Lip Smile vs Smile With Teeth!)
         let pitchAbs = abs(headPitchNorm)
@@ -1434,7 +1530,7 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         let closedSmileGate = 1.0 - teethOpenGate
 
         // 5. Frown (decoupled from JawOpen + resting bite deadband)
-        let frownGate: Float = jawOpen > 0.45 ? max(0.0, 1.0 - (jawOpen - 0.45) * 2.5) : 1.0
+        let frownGate: Float = rawJawOpen > 0.45 ? max(0.0, 1.0 - (rawJawOpen - 0.45) * 2.5) : 1.0
         let frownDeadband: Float = 0.015 + 0.010 * biteMag
         let rightDrop = max(0.0, (b.cornerRightRelY - expectedCornerDrop) - f.rightCornerRelY - frownDeadband)
         let leftDrop = max(0.0, (b.cornerLeftRelY - expectedCornerDrop) - f.leftCornerRelY - frownDeadband)
@@ -1442,7 +1538,7 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         let rawFrownL = Self.shapeResponse(clamp01((leftDrop * 9.5) * gain * frownGate * (1.0 - smileL * 0.85)))
         let (frownR, frownL) = Self.applySmartSymmetry(rawFrownR, rawFrownL, maxBlend: symmetry.blendWeight)
 
-        // 6. LipPucker & LipFunnel
+        // 6. LipPucker & LipFunnel + JawOpen-Funnel Blending (keeps "O" visemes round, never double-gaping!)
         let widthNarrow = max(0.0, (expectedMouthW - f.mouthW) / max(0.15, expectedMouthW))
         let puckerPeak = max(0.12, b.puckerNarrowPeak)
         let aspectRatio = f.outerH / max(0.10, f.mouthW)
@@ -1450,11 +1546,12 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         let aspectGain = max(0.0, aspectRatio - baseAspect - 0.06)
 
         let pucker = Self.shapeResponse(
-            clamp01(((widthNarrow / puckerPeak) * 0.85 + aspectGain * 0.65) * gain * max(0.0, 1.0 - jawOpen * 1.15))
+            clamp01(((widthNarrow / puckerPeak) * 0.85 + aspectGain * 0.65) * gain * max(0.0, 1.0 - rawJawOpen * 1.15))
         )
         let funnel = Self.shapeResponse(
-            clamp01(((widthNarrow / puckerPeak) * 0.60 + aspectGain * 1.25) * gain * clamp01((jawOpen - 0.10) * 3.0))
+            clamp01(((widthNarrow / puckerPeak) * 0.60 + aspectGain * 1.25) * gain * clamp01((rawJawOpen - 0.10) * 3.0))
         )
+        let jawOpen = rawJawOpen * (1.0 - 0.25 * funnel)
 
         // 7. Bite-Safe LipSuck: scale-safe denominator + absolute thinning floor + overbite/underbite lip guard
         let upperAbsThin = max(0.0, b.upperLipBandIOD - f.upperLipBand - (biteCancelEnabled ? 0.013 : 0.005))
@@ -1472,16 +1569,20 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         let closedSmileSeal = max(smileR, smileL) * closedSmileGate * 0.35
         let mouthClosed = clamp01(max(mouthPress * 0.85, max(lipSuckUpper, lipSuckLower) * 0.45, closedSmileSeal))
 
-        // 9. Independent Left & Right CheekPuff (with head-yaw unilateral crosstalk guard!)
+        // 9. Calibrated Independent Left & Right CheekPuff (buccal contour width + buccal shading highlight + yaw guard!)
         let rawExpandR = (f.cheekHalfRightIOD - b.cheekHalfRightIOD) / max(0.30, b.cheekHalfRightIOD)
         let rawExpandL = (f.cheekHalfLeftIOD - b.cheekHalfLeftIOD) / max(0.30, b.cheekHalfLeftIOD)
+        let shadeDeltaR = cheekShade.valid ? max(0.0, cheekShade.ratioRight - b.cheekShadeBaseRight) : 0.0
+        let shadeDeltaL = cheekShade.valid ? max(0.0, cheekShade.ratioLeft - b.cheekShadeBaseLeft) : 0.0
         let bilateralMin = max(0.0, min(rawExpandR, rawExpandL))
-        let yawGuard = abs(faceYawRad) * 0.16
+        let yawGuard = max(abs(faceYawRad) * 0.16, abs(noseShiftX) * 0.45)
         let cleanExpandR = max(bilateralMin, max(0.0, rawExpandR - yawGuard))
         let cleanExpandL = max(bilateralMin, max(0.0, rawExpandL - yawGuard))
+        let cheekSignalR = max(0.0, cleanExpandR - 0.015) + max(0.0, shadeDeltaR - 0.025) * 0.35
+        let cheekSignalL = max(0.0, cleanExpandL - 0.015) + max(0.0, shadeDeltaL - 0.025) * 0.35
         let cheekGate = max(0.0, 1.0 - jawOpen * 2.0) * max(0.0, 1.0 - max(smileR, smileL) * 0.80)
-        let rawCheekPuffR = Self.shapeResponse(clamp01(max(0.0, cleanExpandR - 0.018) * 10.5 * gain * cheekGate))
-        let rawCheekPuffL = Self.shapeResponse(clamp01(max(0.0, cleanExpandL - 0.018) * 10.5 * gain * cheekGate))
+        let rawCheekPuffR = Self.shapeResponse(clamp01((cheekSignalR / max(0.04, b.cheekPuffPeakRight)) * gain * cheekGate))
+        let rawCheekPuffL = Self.shapeResponse(clamp01((cheekSignalL / max(0.04, b.cheekPuffPeakLeft)) * gain * cheekGate))
         let (cheekPuffR, cheekPuffL) = Self.applySmartSymmetry(rawCheekPuffR, rawCheekPuffL, maxBlend: symmetry.blendWeight)
 
         // 10. Upper lip raise & lower lip drop — gated cleanly for teeth reveal vs closed smile!
@@ -1537,6 +1638,8 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         dbg.cheekHalfL = f.cheekHalfLeftIOD
         dbg.cheekBaseL = b.cheekHalfLeftIOD
         dbg.cheekExpandLPct = rawExpandL * 100.0
+        dbg.cheekShadeDeltaR = shadeDeltaR
+        dbg.cheekShadeDeltaL = shadeDeltaL
         dbg.cheekGate = cheekGate
         dbg.cheekPuffR = cheekPuffR
         dbg.cheekPuffL = cheekPuffL
@@ -1717,6 +1820,91 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             meanU: dirSample.u,
             meanV: dirSample.v
         )
+    }
+
+    /// Lighting-invariant buccal cheek shading probe:
+    /// Samples left & right cheek patches halfway between mouth corners and outer jaw contour,
+    /// normalized by nose-bridge luminance. Puffed Persona cheeks catch brighter front shading!
+    private func probeCheekShading(
+        pixelBuffer: CVPixelBuffer,
+        outerLipsImg: [CGPoint],
+        faceContourImg: [CGPoint],
+        noseImg: [CGPoint],
+        mirrorHorizontal: Bool
+    ) -> CheekShadeResult {
+        guard !CVPixelBufferIsPlanar(pixelBuffer),
+              outerLipsImg.count >= 6,
+              faceContourImg.count >= 8,
+              noseImg.count >= 3 else {
+            return CheekShadeResult()
+        }
+
+        CVPixelBufferLockBaseAddress(pixelBuffer, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(pixelBuffer, .readOnly) }
+        guard let baseAddr = CVPixelBufferGetBaseAddress(pixelBuffer) else { return CheekShadeResult() }
+
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(pixelBuffer)
+        let ptr = baseAddr.assumingMemoryBound(to: UInt8.self)
+
+        func meanPatchLuma(center: CGPoint, radius: Int) -> Float {
+            var sum = 0
+            var count = 0
+            let step = max(1, radius / 2)
+            var dy = -radius
+            while dy <= radius {
+                let py = max(0, min(height - 1, height - 1 - Int(center.y) + dy))
+                let rowOff = py * bytesPerRow
+                var dx = -radius
+                while dx <= radius {
+                    let rawPx = mirrorHorizontal ? (width - 1 - Int(center.x) + dx) : (Int(center.x) + dx)
+                    let px = max(0, min(width - 1, rawPx))
+                    let off = rowOff + px * 4
+                    // Fast integer luma: (B + 2*G + R) / 4
+                    sum += (Int(ptr[off]) + 2 * Int(ptr[off + 1]) + Int(ptr[off + 2])) >> 2
+                    count += 1
+                    dx += step
+                }
+                dy += step
+            }
+            return count > 0 ? Float(sum) / Float(count) : 100.0
+        }
+
+        let rightMouth = outerLipsImg.min(by: { $0.x < $1.x })!
+        let leftMouth = outerLipsImg.max(by: { $0.x < $1.x })!
+        let mouthY = (rightMouth.y + leftMouth.y) * 0.5
+        let mouthSpan = max(12.0, leftMouth.x - rightMouth.x)
+
+        let band = faceContourImg.filter { abs($0.y - mouthY) < mouthSpan * 0.7 }
+        guard let outerRight = band.min(by: { $0.x < $1.x }),
+              let outerLeft = band.max(by: { $0.x < $1.x }) else {
+            return CheekShadeResult()
+        }
+
+        let rightCheekPt = CGPoint(x: rightMouth.x * 0.45 + outerRight.x * 0.55, y: mouthY + mouthSpan * 0.14)
+        let leftCheekPt = CGPoint(x: leftMouth.x * 0.45 + outerLeft.x * 0.55, y: mouthY + mouthSpan * 0.14)
+        let nosePt = Self.centroid(noseImg)
+
+        let patchR = max(4, min(14, Int(mouthSpan * 0.14)))
+        let refLuma = max(25.0, meanPatchLuma(center: nosePt, radius: patchR))
+        let rLuma = meanPatchLuma(center: rightCheekPt, radius: patchR)
+        let lLuma = meanPatchLuma(center: leftCheekPt, radius: patchR)
+
+        return CheekShadeResult(
+            valid: true,
+            ratioRight: rLuma / refLuma,
+            ratioLeft: lLuma / refLuma
+        )
+    }
+
+    /// Soft signed center micro-deadzone (locks steady eye contact without dead-center jitter).
+    @inline(__always)
+    private static func applySoftSignedDeadzone(_ v: Float, deadzone: Float) -> Float {
+        let a = abs(v)
+        if a <= deadzone { return 0.0 }
+        let scaled = min(1.0, (a - deadzone) / max(0.01, 1.0 - deadzone))
+        return v >= 0 ? scaled : -scaled
     }
 
     /// Toe-deadzone + smooth gamma curve: removes resting micro-twitches while giving crisp mid-range punch.
