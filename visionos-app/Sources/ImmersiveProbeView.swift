@@ -2,6 +2,7 @@ import ARKit
 import AVKit
 import RealityKit
 import SwiftUI
+import UIKit
 import simd
 
 /// Selectable Persona `.cameraAnchor` lock strategies inside `ImmersiveProbeView`.
@@ -17,17 +18,17 @@ public enum PersonaAnchorMode: String, CaseIterable, Sendable {
     }
 }
 
-/// RealityKit ImmersiveSpace probe with a strict single-anchor `AnchorEntity(.head)` Persona lock:
-/// - Mounts `.cameraAnchor(isActive:)` directly under `AnchorEntity(.head)` at `(0, 0, -0.80)` so
-///   it locks to head yaw, pitch, and roll at 90 Hz from frame 0 with zero `ARKitSession` delay.
-/// - Applies ALVR's 2-tick `isEnabled` toggle (`Head + Flipper`) or `1.5x` vertical pitch overdrive
-///   to defeat Apple's FaceTime camera-lag spring and test vertical pitch clamping live.
-/// - Displays live Persona camera preview + exact `Face Yaw / Pitch / Roll (°)` degrees on the HUD!
+/// RealityKit ImmersiveSpace probe with:
+/// - Strict single-anchor `AnchorEntity(.head)` Persona lock (completely independent of the HUD!)
+/// - Native visionOS-style bottom 3D grab bar to pinch-and-drag the HUD anywhere in 3D room space
+/// - Auto-reopens the main Dashboard window cleanly on Exit or Digital Crown dismissal
 public struct ImmersiveProbeView: View {
     let coordinator: TrackingCoordinator
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
+    @Environment(\.openWindow) private var openWindow
 
     @State private var anchorDriver = PersonaAnchorDriver()
+    @State private var hudDragDriver = HUDDragDriver()
     @State private var anchorArmed: Bool = false
     @State private var anchorMode: PersonaAnchorMode = .headFlipper
 
@@ -37,16 +38,25 @@ public struct ImmersiveProbeView: View {
 
     public var body: some View {
         RealityView { content, attachments in
-            // 1. Room-anchored spatial HUD at comfortable 1.45 m viewing distance (visionOS HIG)
-            let hudRoot = AnchorEntity(world: SIMD3<Float>(0, 1.38, -1.45))
+            // 1. Room-anchored spatial HUD spawned slightly off-center-left so dead center stays clear,
+            //    with a native visionOS bottom 3D grab bar to drag anywhere in room space!
+            let hudRoot = AnchorEntity(world: SIMD3<Float>(-0.36, 1.34, -1.45))
+            hudRoot.orientation = simd_quatf(angle: 0.24, axis: SIMD3<Float>(0, 1, 0))
+
             if let hud = attachments.entity(for: "probe-hud") {
                 hud.position = SIMD3<Float>(0, 0, 0)
                 hudRoot.addChild(hud)
             }
-            content.add(hudRoot)
 
-            // 2. Rigid 90 Hz head-locked `.cameraAnchor` directly under `AnchorEntity(.head)`!
-            //    No opacity-zero hack (avoids SwiftUI/RealityKit culling of cameraAnchor registration).
+            // Native visionOS bottom grab pill (below HUD, never overlapping SwiftUI buttons!)
+            let grabBar = Self.makeBottomGrabBar()
+            hudRoot.addChild(grabBar)
+
+            content.add(hudRoot)
+            hudDragDriver.attach(hudRoot: hudRoot, coordinator: coordinator)
+
+            // 2. Rigid 90 Hz head-locked `.cameraAnchor` directly under `AnchorEntity(.head)`.
+            //    Completely decoupled from `hudRoot` so moving the HUD NEVER moves the Persona camera!
             let headAnchor = AnchorEntity(.head)
             headAnchor.name = "persona_head_anchor"
             if let camAnchorEnt = attachments.entity(for: "persona_camera") {
@@ -77,12 +87,26 @@ public struct ImmersiveProbeView: View {
                     onExit: {
                         Task {
                             anchorArmed = false
+                            openWindow(id: "main")
                             await dismissImmersiveSpace()
                         }
                     }
                 )
             }
         }
+        .gesture(
+            DragGesture()
+                .targetedToAnyEntity()
+                .onChanged { value in
+                    guard value.entity.name == "hud_grab_bar" else { return }
+                    let delta = value.convert(value.translation3D, from: .local, to: .scene)
+                    hudDragDriver.updateDrag(delta: delta)
+                }
+                .onEnded { value in
+                    guard value.entity.name == "hud_grab_bar" else { return }
+                    hudDragDriver.endDrag()
+                }
+        )
         .task {
             // Delay arming by 60 ms so DashboardView's anchor is 100% released first (single-anchor rule)
             try? await Task.sleep(for: .milliseconds(60))
@@ -94,8 +118,32 @@ public struct ImmersiveProbeView: View {
         .onDisappear {
             anchorArmed = false
             anchorDriver.detach()
+            hudDragDriver.detach()
             coordinator.detachWorldTrackingForImmersive()
+            // Reopen the main Dashboard window cleanly if user exited via Digital Crown or Exit button
+            openWindow(id: "main")
         }
+    }
+
+    /// Builds a visionOS HIG bottom window grab pill (22 cm wide frosted bar, generous 3x gaze hitbox).
+    private static func makeBottomGrabBar() -> ModelEntity {
+        let visualMesh = MeshResource.generateBox(
+            width: 0.22,
+            height: 0.011,
+            depth: 0.011,
+            cornerRadius: 0.0055
+        )
+        var mat = UnlitMaterial(color: UIColor(white: 1.0, alpha: 0.65))
+        mat.blending = .transparent(opacity: .init(scale: 0.65))
+        let bar = ModelEntity(mesh: visualMesh, materials: [mat])
+        bar.name = "hud_grab_bar"
+        // Positioned cleanly below the 720x270pt HUD (~0.21 m below center)
+        bar.position = SIMD3<Float>(0, -0.215, 0.004)
+        // Generous gaze/pinch collision envelope (26 cm wide x 5.5 cm tall)
+        bar.components.set(CollisionComponent(shapes: [.generateBox(size: SIMD3<Float>(0.26, 0.055, 0.045))]))
+        bar.components.set(InputTargetComponent())
+        bar.components.set(HoverEffectComponent())
+        return bar
     }
 
     @MainActor
@@ -147,6 +195,52 @@ public struct ImmersiveProbeView: View {
     }
 }
 
+/// Handles 90 Hz 3D drag positioning of `hudRoot` directly on RealityKit entities (zero SwiftUI churn).
+private final class HUDDragDriver {
+    private weak var hudRoot: Entity?
+    private weak var coordinator: TrackingCoordinator?
+    private var dragOrigin: SIMD3<Float>? = nil
+
+    func attach(hudRoot: Entity, coordinator: TrackingCoordinator) {
+        self.hudRoot = hudRoot
+        self.coordinator = coordinator
+    }
+
+    func updateDrag(delta: SIMD3<Float>) {
+        guard let root = hudRoot else { return }
+        if dragOrigin == nil {
+            dragOrigin = root.position
+        }
+        guard let origin = dragOrigin else { return }
+        let nextPos = origin + delta
+        root.position = nextPos
+
+        // Gently yaw HUD around world Y to face the user wherever it's placed
+        let headPos: SIMD3<Float>
+        if let m = coordinator?.latestHeadTransform() {
+            headPos = SIMD3<Float>(m.columns.3.x, m.columns.3.y, m.columns.3.z)
+        } else {
+            headPos = SIMD3<Float>(0, 1.4, 0)
+        }
+        let dx = headPos.x - nextPos.x
+        let dz = headPos.z - nextPos.z
+        if hypot(dx, dz) > 0.15 {
+            let yaw = atan2(dx, dz)
+            root.orientation = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
+        }
+    }
+
+    func endDrag() {
+        dragOrigin = nil
+    }
+
+    func detach() {
+        hudRoot = nil
+        coordinator = nil
+        dragOrigin = nil
+    }
+}
+
 /// Drives the head-locked `.cameraAnchor` entity at 90 Hz via `SceneEvents.Update` with zero SwiftUI churn.
 private final class PersonaAnchorDriver {
     private var updateSub: EventSubscription?
@@ -180,8 +274,6 @@ private final class PersonaAnchorDriver {
                     self.flipperState.toggle()
                 }
             case .headPitchOverdrive:
-                // Exaggerate vertical anchor offset by +0.5x of physical head pitch to counter Apple's
-                // internal gravity-leveled Persona pitch damping when looking up/down!
                 let pitchDeg = coordinator.telemetryPitchEstimate()
                 let extraRad = (pitchDeg * 0.50) * (Float.pi / 180.0)
                 let dist: Float = 0.80
@@ -247,7 +339,6 @@ private struct ImmersiveProbeHUDCard: View {
             }
 
             HStack(spacing: 16) {
-                // Live Persona preview right inside ImmersiveSpace so you can see front-on lock in 360°!
                 ZStack {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .fill(Color.black.opacity(0.35))
@@ -291,8 +382,8 @@ private struct ImmersiveProbeHUDCard: View {
                 .hoverEffect(.highlight)
 
                 Button(action: onCalibrateNeutral) {
-                    Label("Calibrate Neutral", systemImage: "face.dashed")
-                        .frame(minWidth: 180, minHeight: 46)
+                    Label("Quick Neutral", systemImage: "face.dashed")
+                        .frame(minWidth: 165, minHeight: 46)
                 }
                 .buttonStyle(.bordered)
                 .tint(Color.mint)
@@ -310,6 +401,10 @@ private struct ImmersiveProbeHUDCard: View {
                 .contentShape(Capsule())
                 .hoverEffect(.highlight)
             }
+
+            Text("Pinch & drag the bar below to move this HUD anywhere (camera stays head-locked)")
+                .font(.caption2)
+                .foregroundStyle(Color.secondary)
         }
         .padding(22)
         .frame(width: 720)

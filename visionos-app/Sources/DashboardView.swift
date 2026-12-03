@@ -9,6 +9,7 @@ public struct DashboardView: View {
     @ObservedObject var coordinator: TrackingCoordinator
     @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
+    @Environment(\.dismissWindow) private var dismissWindow
     @State private var compactMode: Bool = false
 
     public init(coordinator: TrackingCoordinator) {
@@ -628,7 +629,8 @@ public struct DashboardView: View {
                             try? await Task.sleep(for: .milliseconds(60))
                             let res = await openImmersiveSpace(id: "ImmersiveProbe")
                             if case .opened = res {
-                                // ImmersiveProbeView takes over `.cameraAnchor` & WorldTrackingProvider
+                                // Auto-hide the main dashboard window while immersed so passthrough stays unobstructed!
+                                dismissWindow(id: "main")
                             } else {
                                 coordinator.immersiveProbeOpen = false
                             }
