@@ -62,8 +62,8 @@ class PersonaDeckApp:
         self.speed_var = tk.DoubleVar(value=1.0)
         self.target_host = tk.StringVar(value="127.0.0.1")
         self.target_port = tk.StringVar(value="9095")
-        self.listen_port = tk.StringVar(value="9095")
-        self.pass_through = tk.BooleanVar(value=False)
+        self.listen_port = tk.StringVar(value="9096")
+        self.pass_through = tk.BooleanVar(value=True)
 
         self.tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.tx_seq: int = 1
@@ -336,15 +336,17 @@ class PersonaDeckApp:
 
     def _record_worker(self, port: int) -> None:
         rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        rx.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            # Windows: fail loudly if VRCFT already owns this port instead of silently receiving 0 packets
+            rx.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         try:
             rx.bind(("0.0.0.0", port))
         except OSError as exc:
             self.root.after(0, lambda: messagebox.showerror(
-                "Port Busy",
-                f"Could not bind UDP port {port}: {exc}\n\n"
-                "Tip: If VRCFT is listening on 9095, record on 9096 (or stop VRCFT while recording) "
-                "and enable Live Pass-Through to 127.0.0.1:9095.",
+                "Port Already In Use",
+                f"UDP port {port} is already owned by another app (e.g. VRCFaceTracking).\n\n"
+                "Set Record Port to 9096, enable Live Pass-Through -> 127.0.0.1:9095, "
+                "and set Port = 9096 in PersonaVRC on Vision Pro.",
             ))
             self.root.after(0, self.stop_record)
             rx.close()

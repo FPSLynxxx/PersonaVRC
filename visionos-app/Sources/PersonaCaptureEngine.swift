@@ -20,6 +20,8 @@ public struct CaptureDiagnostics: Sendable {
     public var idleSkippedFrames: UInt64 = 0
     public var totalFrames: UInt64 = 0
     public var faceDetected: Bool = false
+    public var isInterrupted: Bool = false
+    public var interruptionReason: String = "None"
     public var lastError: String? = nil
 }
 
@@ -76,6 +78,73 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         self.aneTracker = aneTracker
         super.init()
         self.cropPixelBuffer = Self.makeCropPixelBuffer(width: 224, height: 224)
+        registerSessionNotifications()
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    private func registerSessionNotifications() {
+        let nc = NotificationCenter.default
+        nc.addObserver(
+            self,
+            selector: #selector(handleSessionInterrupted(_:)),
+            name: AVCaptureSession.wasInterruptedNotification,
+            object: session
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleSessionInterruptionEnded(_:)),
+            name: AVCaptureSession.interruptionEndedNotification,
+            object: session
+        )
+        nc.addObserver(
+            self,
+            selector: #selector(handleSessionRuntimeError(_:)),
+            name: AVCaptureSession.runtimeErrorNotification,
+            object: session
+        )
+    }
+
+    @objc private func handleSessionInterrupted(_ notification: Notification) {
+        let reasonText: String
+        if let raw = notification.userInfo?[AVCaptureSessionInterruptionReasonKey] as? Int {
+            switch raw {
+            case 1: reasonText = "videoDeviceNotAvailableInBackground (1)"
+            case 2: reasonText = "audioDeviceInUseByAnotherClient (2)"
+            case 3: reasonText = "videoDeviceInUseByAnotherClient (3)"
+            case 4: reasonText = "videoDeviceNotAvailableWithMultipleForegroundApps (4)"
+            case 5: reasonText = "videoDeviceNotAvailableDueToSystemPressure (5)"
+            default: reasonText = "InterruptionReason(\(raw))"
+            }
+        } else {
+            reasonText = "Interrupted (no reason code)"
+        }
+        diagLock.withLock {
+            $0.isInterrupted = true
+            $0.interruptionReason = reasonText
+        }
+    }
+
+    @objc private func handleSessionInterruptionEnded(_ notification: Notification) {
+        diagLock.withLock {
+            $0.isInterrupted = false
+            $0.interruptionReason = "None (resumed)"
+        }
+        perceptionQueue.async { [weak self] in
+            guard let self else { return }
+            if !self.session.isRunning {
+                self.session.startRunning()
+            }
+        }
+    }
+
+    @objc private func handleSessionRuntimeError(_ notification: Notification) {
+        let msg = (notification.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.localizedDescription ?? "AVCapture runtime error"
+        diagLock.withLock {
+            $0.lastError = msg
+        }
     }
 
     // MARK: - Configuration setters

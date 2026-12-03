@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Network
 import os
 
 /// Snapshot of UDP transport statistics for the HUD.
@@ -22,6 +23,7 @@ public final class PrioritizedUDPClient {
     private var destAddr = sockaddr_in()
     private var sequence: UInt32 = 0
     private var packetBuffer: [UInt8] = Array(repeating: 0, count: UEKey.packetByteCount)
+    private var permissionProbe: NWConnection?
 
     private let lock = OSAllocatedUnfairLock(initialState: UDPTransportStats())
 
@@ -115,6 +117,28 @@ public final class PrioritizedUDPClient {
             $0.dscpEFActive = (tosResult == 0)
             $0.lastError = nil
         }
+
+        // Trigger visionOS Local Network permission prompt cleanly via Network.framework once
+        triggerLocalNetworkPermission(host: host, port: port)
+    }
+
+    private func triggerLocalNetworkPermission(host: String, port: UInt16) {
+        permissionProbe?.cancel()
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
+        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .udp)
+        conn.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready, .failed(_), .cancelled:
+                conn.cancel()
+                if self?.permissionProbe === conn {
+                    self?.permissionProbe = nil
+                }
+            default:
+                break
+            }
+        }
+        permissionProbe = conn
+        conn.start(queue: DispatchQueue.global(qos: .utility))
     }
 
     public func closeSocket() {

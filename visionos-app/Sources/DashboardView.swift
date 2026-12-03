@@ -1,18 +1,79 @@
+import AVKit
 import SwiftUI
 
 /// Primary visionOS HIG Liquid Glass control & live telemetry dashboard.
 /// Follows Apple visionOS HIG: 44-48pt capsule targets (>= 60pt spacing), restrained native glass,
-/// mandatory `.hoverEffect`, opt-in camera toggle, and standalone Live Tracking Preview.
+/// mandatory `.hoverEffect`, opt-in camera toggle, single active `.cameraAnchor`, compact Shared Space
+/// pill mode, and standalone Live Tracking Preview.
 public struct DashboardView: View {
     @ObservedObject var coordinator: TrackingCoordinator
     @Environment(\.openImmersiveSpace) private var openImmersiveSpace
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
+    @State private var compactMode: Bool = false
 
     public init(coordinator: TrackingCoordinator) {
         self.coordinator = coordinator
     }
 
     public var body: some View {
+        Group {
+            if compactMode {
+                compactPillBar
+            } else {
+                fullDashboard
+            }
+        }
+        // Keep exactly ONE active `.cameraAnchor`: active here in Shared Space, handed off to
+        // `ImmersiveProbeView`'s head-tracked anchor whenever ImmersiveProbe is open.
+        .cameraAnchor(isActive: !coordinator.immersiveProbeOpen && coordinator.trackingEnabled)
+    }
+
+    private var compactPillBar: some View {
+        let t = coordinator.telemetry
+        return HStack(spacing: 14) {
+            statusPill(
+                label: t.capture.isRunning ? String(format: "Cam %.0f", t.capture.captureFPS) : "Cam Off",
+                color: t.capture.isRunning ? Color.green : Color.secondary
+            )
+            statusPill(
+                label: t.frame.state.rawValue,
+                color: stateColor(t.frame.state)
+            )
+            Text("UDP: \(t.udp.packetsSent)")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(t.udp.enabled ? Color.cyan : Color.secondary)
+            if t.capture.isInterrupted {
+                statusPill(label: "INT", color: Color.orange)
+            }
+            Button {
+                coordinator.toggleUDP(!coordinator.udpEnabled)
+            } label: {
+                Image(systemName: coordinator.udpEnabled ? "stop.fill" : "paperplane.fill")
+                    .frame(width: 44, height: 44)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(coordinator.udpEnabled ? Color.red : Color.cyan)
+            .buttonBorderShape(.circle)
+            .contentShape(Circle())
+            .hoverEffect(.highlight)
+
+            Button {
+                compactMode = false
+            } label: {
+                Label("Expand", systemImage: "arrow.up.left.and.arrow.down.right")
+                    .frame(minWidth: 100, minHeight: 44)
+            }
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .contentShape(Capsule())
+            .hoverEffect(.highlight)
+        }
+        .padding(.horizontal, 18)
+        .padding(.vertical, 10)
+        .glassBackgroundEffect(in: Capsule())
+    }
+
+    private var fullDashboard: some View {
         ScrollView {
             VStack(spacing: 20) {
                 headerBar
@@ -54,6 +115,16 @@ public struct DashboardView: View {
                     : "Cam Idle",
                 color: coordinator.telemetry.capture.isRunning ? Color.cyan : Color.secondary
             )
+            Button {
+                compactMode = true
+            } label: {
+                Label("Compact", systemImage: "arrow.down.right.and.arrow.up.left")
+                    .frame(minWidth: 108, minHeight: 44)
+            }
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .contentShape(Capsule())
+            .hoverEffect(.highlight)
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 14)
@@ -169,6 +240,7 @@ public struct DashboardView: View {
                     diagRow("Idle Gate", cap.idleGateActive ? "SKIPPED (0% NPU)" : "ACTIVE")
                     diagRow("Skipped", "\(cap.idleSkippedFrames) / \(cap.totalFrames) frames")
                     diagRow("Face Lock", cap.faceDetected ? "YES" : "NO")
+                    diagRow("Session", cap.isInterrupted ? "INT: \(cap.interruptionReason)" : cap.interruptionReason)
                     if let err = cap.lastError {
                         Text(err)
                             .font(.caption2)
@@ -295,18 +367,48 @@ public struct DashboardView: View {
             HStack(spacing: 12) {
                 TextField("PC IP", text: $coordinator.targetHost)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 165)
+                    .frame(width: 150)
                 TextField("Port", text: $coordinator.targetPortText)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 82)
+                    .frame(width: 74)
+                Button {
+                    coordinator.targetPortText = "9095"
+                    if coordinator.udpEnabled { coordinator.applyUDPSettings() }
+                } label: {
+                    Text("9095 VRCFT")
+                        .font(.caption.bold())
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .tint(coordinator.targetPortText == "9095" ? Color.cyan : Color.secondary)
+                .buttonBorderShape(.capsule)
+                .contentShape(Capsule())
+                .hoverEffect(.highlight)
+
+                Button {
+                    coordinator.targetPortText = "9096"
+                    if coordinator.udpEnabled { coordinator.applyUDPSettings() }
+                } label: {
+                    Text("9096 Deck")
+                        .font(.caption.bold())
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .tint(coordinator.targetPortText == "9096" ? Color.purple : Color.secondary)
+                .buttonBorderShape(.capsule)
+                .contentShape(Capsule())
+                .hoverEffect(.highlight)
+
                 Button {
                     coordinator.toggleUDP(!coordinator.udpEnabled)
                 } label: {
                     Label(
-                        coordinator.udpEnabled ? "Stop Stream" : "Stream 90 Hz",
+                        coordinator.udpEnabled ? "Stop" : "Stream 90 Hz",
                         systemImage: coordinator.udpEnabled ? "stop.fill" : "paperplane.fill"
                     )
-                    .frame(minWidth: 132, minHeight: 44)
+                    .frame(minWidth: 126, minHeight: 44)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(coordinator.udpEnabled ? Color.red : Color.cyan)

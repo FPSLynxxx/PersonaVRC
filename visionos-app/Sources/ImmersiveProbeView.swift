@@ -1,17 +1,17 @@
+import AVKit
 import RealityKit
 import SwiftUI
+import simd
 
-/// Lightweight RealityKit ImmersiveSpace probe designed to test two critical visionOS hypotheses
-/// on real Vision Pro hardware:
-///   1. Does `AVCaptureDevice.systemPreferredCamera` (Persona) keep delivering 30 Hz frames
-///      while an `ImmersiveSpace` is open?
-///   2. Does 90 Hz `WorldTrackingProvider.queryDeviceAnchor` deliver smooth 0 ms VOR head-lock?
-///
-/// Follows Apple visionOS HIG: room-anchored spatial HUD at comfortable 1.45 m viewing distance
-/// (never rigid head-lock!) and zero high-frequency `@Published` churn on `RealityView`.
+/// Lightweight RealityKit ImmersiveSpace probe with ALVR's head-tracked `.cameraAnchor(isActive: true)`
+/// workaround so the Persona virtual camera stays locked to the user's face at 0 lag in 360° inside
+/// an `ImmersiveSpace` alongside 90 Hz `WorldTrackingProvider` VOR head-lock.
 public struct ImmersiveProbeView: View {
     let coordinator: TrackingCoordinator
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
+
+    // Non-@Published controller driving the 90 Hz head-tracked cameraAnchor without SwiftUI re-renders
+    @State private var anchorDriver = PersonaAnchorDriver()
 
     public init(coordinator: TrackingCoordinator) {
         self.coordinator = coordinator
@@ -19,13 +19,29 @@ public struct ImmersiveProbeView: View {
 
     public var body: some View {
         RealityView { content, attachments in
-            let root = AnchorEntity(world: SIMD3<Float>(0, 1.38, -1.45))
+            // 1. Room-anchored spatial status HUD at comfortable 1.45 m viewing distance (visionOS HIG)
+            let hudRoot = AnchorEntity(world: SIMD3<Float>(0, 1.38, -1.45))
             if let hud = attachments.entity(for: "probe-hud") {
                 hud.position = SIMD3<Float>(0, 0, 0)
-                root.addChild(hud)
+                hudRoot.addChild(hud)
             }
-            content.add(root)
+            content.add(hudRoot)
+
+            // 2. Hidden `.cameraAnchor(isActive: true)` entity kept 1 m in front of head (ALVR workaround)
+            if let camAnchorEnt = attachments.entity(for: "persona_camera") {
+                camAnchorEnt.name = "persona_camera_ent"
+                camAnchorEnt.position = SIMD3<Float>(0, 1.45, -1.0)
+                camAnchorEnt.isEnabled = true
+                content.add(camAnchorEnt)
+                anchorDriver.attach(entity: camAnchorEnt, scene: content, coordinator: coordinator)
+            }
         } attachments: {
+            Attachment(id: "persona_camera") {
+                Text("")
+                    .frame(width: 2, height: 2)
+                    .opacity(0.001)
+                    .cameraAnchor(isActive: true)
+            }
             Attachment(id: "probe-hud") {
                 ImmersiveProbeHUDCard(coordinator: coordinator) {
                     Task {
@@ -36,8 +52,46 @@ public struct ImmersiveProbeView: View {
             }
         }
         .onDisappear {
+            anchorDriver.detach()
             coordinator.stopWorldTrackingForImmersive()
         }
+    }
+}
+
+/// Drives the head-following `.cameraAnchor` entity via `SceneEvents.Update` with the 2-tick
+/// `isEnabled` toggle (`cameraFlipper`) so visionOS keeps snapping the Persona camera to the head.
+private final class PersonaAnchorDriver {
+    private var updateSub: EventSubscription?
+    private weak var cameraAnchorEntity: Entity?
+    private var flipperIdx: Int = 0
+    private var flipperState: Bool = true
+
+    func attach(entity: Entity, scene content: RealityViewContent, coordinator: TrackingCoordinator) {
+        self.cameraAnchorEntity = entity
+        updateSub?.cancel()
+        updateSub = content.subscribe(to: SceneEvents.Update.self) { [weak self] _ in
+            guard let self, let ent = self.cameraAnchorEntity else { return }
+            if let m = coordinator.latestHeadTransform() {
+                let headPos = SIMD3<Float>(m.columns.3.x, m.columns.3.y, m.columns.3.z)
+                let backVec = SIMD3<Float>(m.columns.2.x, m.columns.2.y, m.columns.2.z)
+                // Place 1 m directly in front of the user's face (-Z column)
+                ent.position = headPos - backVec
+                ent.orientation = simd_quatf(m)
+
+                // 2-tick toggle forces visionOS to re-snap the virtual Persona camera with zero lag
+                ent.isEnabled = self.flipperState
+                self.flipperIdx += 1
+                if self.flipperIdx % 2 == 0 {
+                    self.flipperState.toggle()
+                }
+            }
+        }
+    }
+
+    func detach() {
+        updateSub?.cancel()
+        updateSub = nil
+        cameraAnchorEntity = nil
     }
 }
 
@@ -54,10 +108,10 @@ private struct ImmersiveProbeHUDCard: View {
                 Image(systemName: "visionpro")
                     .font(.title3)
                     .foregroundStyle(Color.cyan)
-                Text("ImmersiveSpace + VOR Coexistence Probe")
+                Text("ImmersiveSpace + Head-Locked .cameraAnchor")
                     .font(.headline)
                 Spacer()
-                Text(t.capture.captureFPS > 1.0 ? "PERSONA LIVE" : "PERSONA PAUSED")
+                Text(t.capture.captureFPS > 1.0 ? "PERSONA LIVE" : (t.capture.isInterrupted ? "INTERRUPTED" : "PAUSED"))
                     .font(.caption.bold().monospaced())
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
@@ -68,15 +122,21 @@ private struct ImmersiveProbeHUDCard: View {
                     .foregroundStyle(t.capture.captureFPS > 1.0 ? Color.green : Color.orange)
             }
 
-            HStack(spacing: 16) {
+            HStack(spacing: 14) {
                 statTile("Cam FPS", String(format: "%.1f", t.capture.captureFPS))
-                statTile("Synth Hz", String(format: "%.0f", t.synthFPS))
+                statTile("ANE p50", String(format: "%.2f ms", t.aneP50Ms))
                 statTile("Head Yaw", String(format: "%+.1f°", t.headYawDeg))
                 statTile("VOR ΔYaw", String(format: "%+.1f°", t.frame.vorDeltaYawDeg))
                 statTile("UDP Pkts", "\(t.udp.packetsSent)")
             }
 
-            Text("Nod or turn your head gently to verify 0 ms VOR eye-lock & confirm whether Persona camera FPS stays at 30 Hz inside ImmersiveSpace.")
+            if t.capture.isInterrupted || t.capture.interruptionReason != "None" {
+                Text("AVCapture status: \(t.capture.interruptionReason)")
+                    .font(.caption.monospaced())
+                    .foregroundStyle(t.capture.isInterrupted ? Color.orange : Color.green)
+            }
+
+            Text("Turn your head 360° — the hidden .cameraAnchor tracks 1 m in front of your face so your Persona stays centered.")
                 .font(.caption)
                 .foregroundStyle(Color.secondary)
                 .multilineTextAlignment(.center)
@@ -92,7 +152,7 @@ private struct ImmersiveProbeHUDCard: View {
             .hoverEffect(.highlight)
         }
         .padding(22)
-        .frame(width: 640)
+        .frame(width: 680)
         .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
     }
 

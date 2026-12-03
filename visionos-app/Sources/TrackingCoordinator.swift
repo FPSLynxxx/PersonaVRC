@@ -43,7 +43,9 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
 
     private let arkitSession = ARKitSession()
     private let worldTracking = WorldTrackingProvider()
-    private let headPoseLock = OSAllocatedUnfairLock(initialState: (active: false, yawDeg: Float(0), pitchDeg: Float(0)))
+    private let headPoseLock = OSAllocatedUnfairLock(
+        initialState: (active: false, yawDeg: Float(0), pitchDeg: Float(0), transform: matrix_identity_float4x4)
+    )
 
     private struct SynthConfig {
         var syntheticDemo: Bool = false
@@ -82,6 +84,13 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
 
     public func currentSnapshot() -> UITelemetrySnapshot {
         latestSnapshotLock.withLock { $0 }
+    }
+
+    /// Lock-safe 90 Hz head transform for head-locked `.cameraAnchor` inside RealityView (zero @Published churn).
+    public func latestHeadTransform() -> simd_float4x4? {
+        headPoseLock.withLock { state in
+            state.active ? state.transform : nil
+        }
     }
 
     public func setSyntheticDemo(_ enabled: Bool) {
@@ -170,6 +179,7 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
             headPoseLock.withLock {
                 $0.yawDeg = yaw
                 $0.pitchDeg = pitch
+                $0.transform = m
             }
         }
 
@@ -319,6 +329,11 @@ public final class TrackingCoordinator: ObservableObject {
     @Published public var previewImage: CGImage? = nil
 
     private let runtime = TrackingPipelineRuntime()
+
+    /// Non-isolated head transform accessor for RealityView's 90 Hz SceneEvents.Update loop.
+    nonisolated public func latestHeadTransform() -> simd_float4x4? {
+        runtime.latestHeadTransform()
+    }
 
     public init() {
         runtime.captureEngine.onPreviewImage = { [weak self] cgImage in
