@@ -1,4 +1,5 @@
 import ARKit
+import AudioToolbox
 import CoreGraphics
 import Foundation
 import QuartzCore
@@ -323,7 +324,9 @@ public final class TrackingCoordinator: ObservableObject {
     @Published public var mouthGain: Float = 1.25
     @Published public var symmetryAssist: SymmetryAssistLevel = .balanced
     @Published public var activeWizardStep: CalibrationStep? = nil
+    @Published public var wizardCountdown: Int = 0
     @Published public var wizardCapturing: Bool = false
+    @Published public var quickNeutralCountdown: Int = 0
     @Published public var hasCustomCalibration: Bool = false
     @Published public var immersiveProbeOpen: Bool = false
 
@@ -331,6 +334,8 @@ public final class TrackingCoordinator: ObservableObject {
     @Published public var previewImage: CGImage? = nil
 
     private let runtime = TrackingPipelineRuntime()
+    private var wizardTimerTask: Task<Void, Never>? = nil
+    private var quickNeutralTask: Task<Void, Never>? = nil
 
     /// Non-isolated head transform accessor for RealityView's 90 Hz SceneEvents.Update loop.
     nonisolated public func latestHeadTransform() -> simd_float4x4? {
@@ -348,7 +353,14 @@ public final class TrackingCoordinator: ObservableObject {
                 guard let self else { return }
                 self.wizardCapturing = false
                 self.hasCustomCalibration = true
-                self.activeWizardStep = completed.next
+                AudioServicesPlaySystemSound(1114) // Crisp completion chime (eyes-closed friendly!)
+                if let nextStep = completed.next {
+                    self.activeWizardStep = nextStep
+                    self.scheduleAutoCountdown(for: nextStep)
+                } else {
+                    self.activeWizardStep = nil
+                    self.wizardCountdown = 0
+                }
             }
         }
         hasCustomCalibration = runtime.captureEngine.isProfileCustomCalibrated()
@@ -399,33 +411,76 @@ public final class TrackingCoordinator: ObservableObject {
         runtime.captureEngine.setSymmetryAssist(symmetryAssist)
     }
 
+    /// Starts a hands-free 2-second centered countdown before capturing neutral so your eyes
+    /// are looking dead-center at the reticle (not off-center at a button!).
     public func calibrateNeutralFace() {
-        runtime.captureEngine.requestNeutralCalibration()
+        quickNeutralTask?.cancel()
+        quickNeutralCountdown = 2
+        quickNeutralTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            AudioServicesPlaySystemSound(1104)
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled else { return }
+            self.quickNeutralCountdown = 1
+            AudioServicesPlaySystemSound(1104)
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled else { return }
+            self.quickNeutralCountdown = 0
+            AudioServicesPlaySystemSound(1114)
+            self.runtime.captureEngine.requestNeutralCalibration()
+        }
     }
 
     public func startCalibrationWizard() {
+        quickNeutralTask?.cancel()
+        quickNeutralCountdown = 0
         if !trackingEnabled {
             toggleTracking(true)
         }
         wizardCapturing = false
         activeWizardStep = .neutral
+        scheduleAutoCountdown(for: .neutral)
     }
 
-    public func captureCurrentWizardStep() {
-        guard let step = activeWizardStep, !wizardCapturing else { return }
-        wizardCapturing = true
-        runtime.captureEngine.captureCalibrationStep(step)
+    private func scheduleAutoCountdown(for step: CalibrationStep) {
+        wizardTimerTask?.cancel()
+        wizardCountdown = 3
+        wizardTimerTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            for tick in [3, 2, 1] {
+                guard !Task.isCancelled, self.activeWizardStep == step else { return }
+                self.wizardCountdown = tick
+                AudioServicesPlaySystemSound(1104) // Soft countdown tick
+                try? await Task.sleep(for: .milliseconds(950))
+            }
+            guard !Task.isCancelled, self.activeWizardStep == step else { return }
+            self.wizardCountdown = 0
+            self.wizardCapturing = true
+            AudioServicesPlaySystemSound(1113) // Capture start tone
+            self.runtime.captureEngine.captureCalibrationStep(step)
+        }
     }
 
     public func skipCurrentWizardStep() {
+        wizardTimerTask?.cancel()
         runtime.captureEngine.cancelCalibrationStep()
         wizardCapturing = false
-        activeWizardStep = activeWizardStep?.next
+        wizardCountdown = 0
+        if let next = activeWizardStep?.next {
+            activeWizardStep = next
+            scheduleAutoCountdown(for: next)
+        } else {
+            activeWizardStep = nil
+        }
     }
 
     public func cancelCalibrationWizard() {
+        wizardTimerTask?.cancel()
+        quickNeutralTask?.cancel()
         runtime.captureEngine.cancelCalibrationStep()
         wizardCapturing = false
+        wizardCountdown = 0
+        quickNeutralCountdown = 0
         activeWizardStep = nil
     }
 

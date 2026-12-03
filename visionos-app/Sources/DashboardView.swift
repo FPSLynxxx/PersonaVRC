@@ -74,68 +74,73 @@ public struct DashboardView: View {
     }
 
     private var fullDashboard: some View {
-        ScrollView {
-            VStack(spacing: 18) {
-                headerBar
-                if let step = coordinator.activeWizardStep {
-                    calibrationWizardBanner(step: step)
+        ZStack {
+            ScrollView {
+                VStack(spacing: 18) {
+                    headerBar
+                    HStack(alignment: .top, spacing: 20) {
+                        leftColumn
+                        rightColumn
+                    }
+                    controlsFooter
                 }
-                HStack(alignment: .top, spacing: 20) {
-                    leftColumn
-                    rightColumn
-                }
-                controlsFooter
+                .padding(24)
             }
-            .padding(24)
+            .opacity((coordinator.activeWizardStep != nil || coordinator.quickNeutralCountdown > 0) ? 0.22 : 1.0)
+            .allowsHitTesting(coordinator.activeWizardStep == nil && coordinator.quickNeutralCountdown == 0)
+
+            // Dead-center hands-free calibration overlay aligned to the exact `.cameraAnchor` center!
+            if let step = coordinator.activeWizardStep {
+                centeredCalibrationOverlay(step: step)
+            } else if coordinator.quickNeutralCountdown > 0 {
+                quickNeutralOverlay(seconds: coordinator.quickNeutralCountdown)
+            }
         }
         .frame(minWidth: 1020, minHeight: 700)
         .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
     }
 
-    private func calibrationWizardBanner(step: CalibrationStep) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 12) {
-                Image(systemName: "slider.horizontal.3")
-                    .font(.title3)
-                    .foregroundStyle(Color.mint)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(step.title)
-                        .font(.headline)
-                    Text(step.instruction)
-                        .font(.subheadline)
-                        .foregroundStyle(Color.secondary)
-                }
-                Spacer()
-                if coordinator.wizardCapturing {
-                    ProgressView()
-                    Text("Capturing...")
-                        .font(.caption.bold())
-                        .foregroundStyle(Color.mint)
-                }
-            }
+    private func quickNeutralOverlay(seconds: Int) -> some View {
+        VStack(spacing: 20) {
+            Text("Quick Neutral Calibration")
+                .font(.title2.bold())
+            centerReticle(countdown: seconds, capturing: false)
+            Text("Relax your face and look dead-center at the dot")
+                .font(.headline)
+                .foregroundStyle(Color.secondary)
+        }
+        .padding(36)
+        .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+    }
 
-            HStack(spacing: 14) {
-                Button {
-                    coordinator.captureCurrentWizardStep()
-                } label: {
-                    Label(
-                        coordinator.wizardCapturing ? "Hold Pose..." : "Capture Pose (0.6s)",
-                        systemImage: "checkmark.circle.fill"
-                    )
-                    .frame(minWidth: 200, minHeight: 46)
-                }
-                .disabled(coordinator.wizardCapturing)
-                .buttonStyle(.borderedProminent)
-                .tint(Color.mint)
-                .buttonBorderShape(.capsule)
-                .contentShape(Capsule())
-                .hoverEffect(.highlight)
+    private func centeredCalibrationOverlay(step: CalibrationStep) -> some View {
+        VStack(spacing: 22) {
+            Text(step.title)
+                .font(.title2.bold())
+                .foregroundStyle(Color.mint)
 
+            Text(step.instruction)
+                .font(.headline)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 520)
+
+            // Exact geometric center fixation target (aligned to `.cameraAnchor`!)
+            centerReticle(countdown: coordinator.wizardCountdown, capturing: coordinator.wizardCapturing)
+
+            Text(
+                coordinator.wizardCapturing
+                    ? "Hold steady — capturing 18 frames..."
+                    : "Hands-free auto-capture: look dead-center at the dot (listen for chime on Eyes Shut)"
+            )
+            .font(.subheadline)
+            .foregroundStyle(coordinator.wizardCapturing ? Color.green : Color.secondary)
+
+            HStack(spacing: 16) {
                 Button {
                     coordinator.skipCurrentWizardStep()
                 } label: {
                     Text("Skip Step")
-                        .frame(minWidth: 110, minHeight: 46)
+                        .frame(minWidth: 120, minHeight: 46)
                 }
                 .buttonStyle(.bordered)
                 .buttonBorderShape(.capsule)
@@ -146,7 +151,7 @@ public struct DashboardView: View {
                     coordinator.cancelCalibrationWizard()
                 } label: {
                     Text("Cancel")
-                        .frame(minWidth: 96, minHeight: 46)
+                        .frame(minWidth: 110, minHeight: 46)
                 }
                 .buttonStyle(.bordered)
                 .tint(Color.red)
@@ -154,9 +159,37 @@ public struct DashboardView: View {
                 .contentShape(Capsule())
                 .hoverEffect(.highlight)
             }
+            .padding(.top, 8)
         }
-        .padding(18)
-        .background(Color.mint.opacity(0.14), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .padding(36)
+        .frame(maxWidth: 640)
+        .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+    }
+
+    private func centerReticle(countdown: Int, capturing: Bool) -> some View {
+        ZStack {
+            Circle()
+                .stroke(capturing ? Color.green : Color.cyan, lineWidth: 4)
+                .frame(width: 118, height: 118)
+            Circle()
+                .stroke((capturing ? Color.green : Color.cyan).opacity(0.35), lineWidth: 2)
+                .frame(width: 68, height: 68)
+            Circle()
+                .fill(capturing ? Color.green : Color.white)
+                .frame(width: 12, height: 12)
+            if capturing {
+                Text("HOLD")
+                    .font(.caption.bold().monospaced())
+                    .foregroundStyle(Color.green)
+                    .offset(y: 34)
+            } else if countdown > 0 {
+                Text("\(countdown)")
+                    .font(.title.bold().monospacedDigit())
+                    .foregroundStyle(Color.cyan)
+                    .offset(y: 36)
+            }
+        }
+        .padding(.vertical, 6)
     }
 
     // MARK: - Header
