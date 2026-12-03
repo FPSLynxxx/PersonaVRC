@@ -128,7 +128,16 @@ public final class PrioritizedUDPClient {
         let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .udp)
         conn.stateUpdateHandler = { [weak self] state in
             switch state {
-            case .ready, .failed(_), .cancelled:
+            case .ready:
+                // Send a tiny 1-byte probe? No — send a valid 108B zero-flag frame so visionOS forces LAN permission check!
+                let probe = Data(count: UEKey.packetByteCount)
+                conn.send(content: probe, completion: .contentProcessed { _ in
+                    conn.cancel()
+                    if self?.permissionProbe === conn {
+                        self?.permissionProbe = nil
+                    }
+                })
+            case .failed(_), .cancelled:
                 conn.cancel()
                 if self?.permissionProbe === conn {
                     self?.permissionProbe = nil

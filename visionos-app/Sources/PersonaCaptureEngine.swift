@@ -217,7 +217,6 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             if self.session.isRunning { return }
 
             self.session.beginConfiguration()
-            defer { self.session.commitConfiguration() }
 
             // Clear any previous inputs/outputs on restart
             for input in self.session.inputs { self.session.removeInput(input) }
@@ -225,6 +224,7 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
 
             // Section 5.1: Bind AVCaptureDevice.systemPreferredCamera (Persona virtual camera on visionOS)
             guard let device = AVCaptureDevice.systemPreferredCamera else {
+                self.session.commitConfiguration()
                 self.diagLock.withLock {
                     $0.isRunning = false
                     $0.lastError = "No systemPreferredCamera / Persona virtual camera available."
@@ -238,9 +238,19 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
                     self.session.addInput(input)
                 }
 
-                // visionOS delivers Persona virtual camera at its native NV12 full-range IOSurface resolution
+                // Prefer zero-copy NV12 full-range IOSurface when supported; fall back cleanly to 420v or 32BGRA
+                let available = self.videoOutput.availableVideoPixelFormatTypes
+                let chosenFormat: OSType
+                if available.contains(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+                    chosenFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                } else if available.contains(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+                    chosenFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                } else {
+                    chosenFormat = kCVPixelFormatType_32BGRA
+                }
+
                 self.videoOutput.videoSettings = [
-                    kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+                    kCVPixelBufferPixelFormatTypeKey as String: Int(chosenFormat)
                 ]
                 self.videoOutput.alwaysDiscardsLateVideoFrames = true
                 self.videoOutput.setSampleBufferDelegate(self, queue: self.perceptionQueue)
@@ -254,6 +264,7 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
                     $0.lastError = nil
                 }
             } catch {
+                self.session.commitConfiguration()
                 self.diagLock.withLock {
                     $0.isRunning = false
                     $0.lastError = "AVCapture setup failed: \(error.localizedDescription)"
@@ -261,10 +272,16 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
                 return
             }
 
+            // CRITICAL: commitConfiguration() MUST finish BEFORE startRunning() (otherwise AVFCapture throws NSGenericException!)
+            self.session.commitConfiguration()
             self.session.startRunning()
             self.fpsWindowStart = CACurrentMediaTime()
             self.fpsWindowFrames = 0
-            self.diagLock.withLock { $0.isRunning = self.session.isRunning }
+            self.diagLock.withLock {
+                $0.isRunning = self.session.isRunning
+                $0.isInterrupted = false
+                $0.interruptionReason = "Active"
+            }
         }
     }
 
