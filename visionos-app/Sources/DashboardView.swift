@@ -583,7 +583,7 @@ public struct DashboardView: View {
                     coordinator.startCalibrationWizard()
                 } label: {
                     Label(
-                        coordinator.hasCustomCalibration ? "Recalibrate (7-Step)" : "Calibrate Face (7-Step)",
+                        coordinator.hasCustomCalibration ? "Recalibrate (9-Step)" : "Calibrate Face (9-Step)",
                         systemImage: "slider.horizontal.3"
                     )
                     .frame(minWidth: 205, minHeight: 48)
@@ -656,6 +656,9 @@ public struct DashboardView: View {
                 togglePill("Mirror", isOn: $coordinator.mirrorHorizontal) {
                     coordinator.applyCaptureSettings()
                 }
+                togglePill("Preview", isOn: $coordinator.previewEnabled) {
+                    coordinator.applyCaptureSettings()
+                }
                 togglePill("Demo", isOn: $coordinator.syntheticDemoMode) {
                     coordinator.toggleSyntheticDemo(coordinator.syntheticDemoMode)
                 }
@@ -686,6 +689,28 @@ public struct DashboardView: View {
                 }
                 .buttonStyle(.bordered)
                 .tint(Color.purple)
+                .buttonBorderShape(.capsule)
+                .contentShape(Capsule())
+                .hoverEffect(.highlight)
+
+                Button {
+                    if coordinator.eyeGain < 1.15 {
+                        coordinator.eyeGain = 1.35
+                    } else if coordinator.eyeGain < 1.55 {
+                        coordinator.eyeGain = 1.75
+                    } else {
+                        coordinator.eyeGain = 1.00
+                    }
+                    coordinator.applyCaptureSettings()
+                } label: {
+                    Text(String(format: "Eye %.2fx", coordinator.eyeGain))
+                        .font(.caption.bold().monospacedDigit())
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .tint(Color.mint)
                 .buttonBorderShape(.capsule)
                 .contentShape(Capsule())
                 .hoverEffect(.highlight)

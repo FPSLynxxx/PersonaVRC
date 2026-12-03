@@ -196,6 +196,8 @@ public struct ImmersiveProbeView: View {
 }
 
 /// Handles 90 Hz 3D drag positioning of `hudRoot` directly on RealityKit entities (zero SwiftUI churn).
+/// Keeps `hudRoot.orientation` FROZEN during drag so `.local -> .scene` vector conversion never oscillates,
+/// then gently faces the user on release (`endDrag`).
 private final class HUDDragDriver {
     private weak var hudRoot: Entity?
     private weak var coordinator: TrackingCoordinator?
@@ -212,26 +214,37 @@ private final class HUDDragDriver {
             dragOrigin = root.position
         }
         guard let origin = dragOrigin else { return }
-        let nextPos = origin + delta
-        root.position = nextPos
-
-        // Gently yaw HUD around world Y to face the user wherever it's placed
-        let headPos: SIMD3<Float>
-        if let m = coordinator?.latestHeadTransform() {
-            headPos = SIMD3<Float>(m.columns.3.x, m.columns.3.y, m.columns.3.z)
-        } else {
-            headPos = SIMD3<Float>(0, 1.4, 0)
+        var nextPos = origin + delta
+        // Keep HUD within comfortable reach (0.65 m .. 2.8 m) and sensible height
+        nextPos.y = max(0.55, min(2.35, nextPos.y))
+        let headPos = currentHeadPos()
+        let offset = nextPos - headPos
+        let dist = simd_length(offset)
+        if dist > 0.01 {
+            let clampedDist = max(0.65, min(2.80, dist))
+            nextPos = headPos + (offset / dist) * clampedDist
         }
-        let dx = headPos.x - nextPos.x
-        let dz = headPos.z - nextPos.z
+        root.position = nextPos
+    }
+
+    func endDrag() {
+        defer { dragOrigin = nil }
+        guard let root = hudRoot else { return }
+        // Gently face the user around world Y ONLY after release so drag coordinates stay rock-solid!
+        let headPos = currentHeadPos()
+        let dx = headPos.x - root.position.x
+        let dz = headPos.z - root.position.z
         if hypot(dx, dz) > 0.15 {
             let yaw = atan2(dx, dz)
             root.orientation = simd_quatf(angle: yaw, axis: SIMD3<Float>(0, 1, 0))
         }
     }
 
-    func endDrag() {
-        dragOrigin = nil
+    private func currentHeadPos() -> SIMD3<Float> {
+        if let m = coordinator?.latestHeadTransform() {
+            return SIMD3<Float>(m.columns.3.x, m.columns.3.y, m.columns.3.z)
+        }
+        return SIMD3<Float>(0, 1.4, 0)
     }
 
     func detach() {

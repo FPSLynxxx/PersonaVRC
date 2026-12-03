@@ -212,8 +212,8 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
 
         udpClient.sendFrame(flags: frame.flags, ueWeights: frame.ueWeights)
 
-        // Emit throttled UI snapshot at ~15 Hz (every 6th tick)
-        if synthTickCount % 6 == 0 {
+        // Emit throttled UI snapshot at ~7.5 Hz (every 12th 90 Hz tick) so SwiftUI & RealityView stay 90 fps smooth!
+        if synthTickCount % 12 == 0 {
             let headInfo = headPoseLock.withLock { $0 }
             let snap = UITelemetrySnapshot(
                 capture: captureEngine.currentDiagnostics(),
@@ -316,12 +316,14 @@ public final class TrackingCoordinator: ObservableObject {
     @Published public var targetHost: String = "192.168.1.99"
     @Published public var targetPortText: String = "9095"
     @Published public var mirrorHorizontal: Bool = true
-    @Published public var runANEBenchmark: Bool = true
+    @Published public var runANEBenchmark: Bool = false
+    @Published public var previewEnabled: Bool = true
     @Published public var idleGateEnabled: Bool = true
     @Published public var vorLockEnabled: Bool = true
     @Published public var blinkLatchEnabled: Bool = true
     @Published public var micPlosiveEnabled: Bool = false
     @Published public var mouthGain: Float = 1.25
+    @Published public var eyeGain: Float = 1.35
     @Published public var symmetryAssist: SymmetryAssistLevel = .balanced
     @Published public var activeWizardStep: CalibrationStep? = nil
     @Published public var wizardCountdown: Int = 0
@@ -406,9 +408,14 @@ public final class TrackingCoordinator: ObservableObject {
     public func applyCaptureSettings() {
         runtime.captureEngine.setMirrorHorizontal(mirrorHorizontal)
         runtime.captureEngine.setRunANEBenchmark(runANEBenchmark)
+        runtime.captureEngine.setEnablePreviewImage(previewEnabled)
         runtime.captureEngine.setEnableIdleGate(idleGateEnabled)
         runtime.captureEngine.setMouthGain(mouthGain)
+        runtime.captureEngine.setEyeGain(eyeGain)
         runtime.captureEngine.setSymmetryAssist(symmetryAssist)
+        if !previewEnabled {
+            previewImage = nil
+        }
     }
 
     /// Starts a hands-free 2-second centered countdown before capturing neutral so your eyes
@@ -489,11 +496,13 @@ public final class TrackingCoordinator: ObservableObject {
         runtime.captureEngine.resetCalibrationToDefaults()
         hasCustomCalibration = false
         mirrorHorizontal = true
-        runANEBenchmark = true
+        runANEBenchmark = false
+        previewEnabled = true
         idleGateEnabled = true
         vorLockEnabled = true
         blinkLatchEnabled = true
         mouthGain = 1.25
+        eyeGain = 1.35
         symmetryAssist = .balanced
         if micPlosiveEnabled {
             toggleMicPlosive(false)
