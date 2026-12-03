@@ -498,7 +498,16 @@ public struct DashboardView: View {
                             await dismissImmersiveSpace()
                             coordinator.detachWorldTrackingForImmersive()
                         } else {
-                            let _ = await openImmersiveSpace(id: "ImmersiveProbe")
+                            // CRITICAL: Deactivate DashboardView's `.cameraAnchor` BEFORE opening ImmersiveSpace
+                            // so visionOS never sees two simultaneous anchors and hands ownership cleanly!
+                            coordinator.immersiveProbeOpen = true
+                            try? await Task.sleep(for: .milliseconds(60))
+                            let res = await openImmersiveSpace(id: "ImmersiveProbe")
+                            if case .opened = res {
+                                // ImmersiveProbeView takes over `.cameraAnchor` & WorldTrackingProvider
+                            } else {
+                                coordinator.immersiveProbeOpen = false
+                            }
                         }
                     }
                 } label: {

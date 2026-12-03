@@ -20,6 +20,9 @@ public struct CaptureDiagnostics: Sendable {
     public var idleSkippedFrames: UInt64 = 0
     public var totalFrames: UInt64 = 0
     public var faceDetected: Bool = false
+    public var faceYawDeg: Float = 0
+    public var facePitchDeg: Float = 0
+    public var faceRollDeg: Float = 0
     public var isInterrupted: Bool = false
     public var interruptionReason: String = "None"
     public var lastError: String? = nil
@@ -572,6 +575,16 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         // plus Vision's native 3D face.pitch when provided.
         let curNoseTipY: Float = noseU.isEmpty ? -0.48 : Float(noseU.min(by: { $0.y < $1.y })!.y)
         let vnPitchRad: Float = face.pitch?.floatValue ?? 0.0
+        let vnYawRad: Float = face.yaw?.floatValue ?? 0.0
+        let degPerRad: Float = 180.0 / Float.pi
+        let liveYawDeg = vnYawRad * degPerRad
+        let livePitchDeg = vnPitchRad * degPerRad
+        let liveRollDeg = Float(rollAngle) * degPerRad
+        diagLock.withLock {
+            $0.faceYawDeg = liveYawDeg
+            $0.facePitchDeg = livePitchDeg
+            $0.faceRollDeg = liveRollDeg
+        }
         let pitchDeltaIOD: Float = faceBaseline.sampleCount > 0 ? (curNoseTipY - faceBaseline.noseTipY) : 0.0
         // Positive = pitched up, Negative = pitched down (in approximate degrees-normalized [-1, 1] units)
         let headPitchNorm: Float = max(-1.0, min(1.0, (pitchDeltaIOD * 4.0) + (vnPitchRad * 1.4)))
