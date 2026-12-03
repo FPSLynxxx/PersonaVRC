@@ -290,8 +290,9 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
             .jawOpen, .mouthClosed,
             .mouthCornerPullRight, .mouthCornerPullLeft,
             .browInnerUpRight, .browOuterUpRight, .browLowererRight,
-            .cheekSquintRight, .lipPuckerUpperRight, .lipFunnelUpperRight,
-            .mouthFrownRight, .mouthPressRight
+            .cheekSquintRight, .cheekPuffRight,
+            .lipPuckerUpperRight, .lipFunnelUpperRight, .lipSuckUpperRight,
+            .mouthFrownRight, .mouthPressRight, .tongueOut
         ]
         var pairs: [(name: String, value: Float)] = []
         pairs.reserveCapacity(tracked.count)
@@ -320,6 +321,10 @@ public final class TrackingCoordinator: ObservableObject {
     @Published public var blinkLatchEnabled: Bool = true
     @Published public var micPlosiveEnabled: Bool = false
     @Published public var mouthGain: Float = 1.25
+    @Published public var symmetryAssist: SymmetryAssistLevel = .balanced
+    @Published public var activeWizardStep: CalibrationStep? = nil
+    @Published public var wizardCapturing: Bool = false
+    @Published public var hasCustomCalibration: Bool = false
     @Published public var immersiveProbeOpen: Bool = false
 
     @Published public var telemetry = UITelemetrySnapshot()
@@ -338,6 +343,15 @@ public final class TrackingCoordinator: ObservableObject {
                 self?.previewImage = cgImage
             }
         }
+        runtime.captureEngine.onCalibrationStepCompleted = { [weak self] completed in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.wizardCapturing = false
+                self.hasCustomCalibration = true
+                self.activeWizardStep = completed.next
+            }
+        }
+        hasCustomCalibration = runtime.captureEngine.isProfileCustomCalibrated()
         runtime.onTelemetrySnapshot = { [weak self] snap in
             Task { @MainActor [weak self] in
                 self?.telemetry = snap
@@ -382,10 +396,55 @@ public final class TrackingCoordinator: ObservableObject {
         runtime.captureEngine.setRunANEBenchmark(runANEBenchmark)
         runtime.captureEngine.setEnableIdleGate(idleGateEnabled)
         runtime.captureEngine.setMouthGain(mouthGain)
+        runtime.captureEngine.setSymmetryAssist(symmetryAssist)
     }
 
     public func calibrateNeutralFace() {
         runtime.captureEngine.requestNeutralCalibration()
+    }
+
+    public func startCalibrationWizard() {
+        if !trackingEnabled {
+            toggleTracking(true)
+        }
+        wizardCapturing = false
+        activeWizardStep = .neutral
+    }
+
+    public func captureCurrentWizardStep() {
+        guard let step = activeWizardStep, !wizardCapturing else { return }
+        wizardCapturing = true
+        runtime.captureEngine.captureCalibrationStep(step)
+    }
+
+    public func skipCurrentWizardStep() {
+        runtime.captureEngine.cancelCalibrationStep()
+        wizardCapturing = false
+        activeWizardStep = activeWizardStep?.next
+    }
+
+    public func cancelCalibrationWizard() {
+        runtime.captureEngine.cancelCalibrationStep()
+        wizardCapturing = false
+        activeWizardStep = nil
+    }
+
+    public func resetAllToDefaults() {
+        cancelCalibrationWizard()
+        runtime.captureEngine.resetCalibrationToDefaults()
+        hasCustomCalibration = false
+        mirrorHorizontal = true
+        runANEBenchmark = true
+        idleGateEnabled = true
+        vorLockEnabled = true
+        blinkLatchEnabled = true
+        mouthGain = 1.25
+        symmetryAssist = .balanced
+        if micPlosiveEnabled {
+            toggleMicPlosive(false)
+        }
+        applyCaptureSettings()
+        applySynthSettings()
     }
 
     public func applySynthSettings() {

@@ -75,8 +75,11 @@ public struct DashboardView: View {
 
     private var fullDashboard: some View {
         ScrollView {
-            VStack(spacing: 20) {
+            VStack(spacing: 18) {
                 headerBar
+                if let step = coordinator.activeWizardStep {
+                    calibrationWizardBanner(step: step)
+                }
                 HStack(alignment: .top, spacing: 20) {
                     leftColumn
                     rightColumn
@@ -85,8 +88,75 @@ public struct DashboardView: View {
             }
             .padding(24)
         }
-        .frame(minWidth: 980, minHeight: 680)
+        .frame(minWidth: 1020, minHeight: 700)
         .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+    }
+
+    private func calibrationWizardBanner(step: CalibrationStep) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 12) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.title3)
+                    .foregroundStyle(Color.mint)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(step.title)
+                        .font(.headline)
+                    Text(step.instruction)
+                        .font(.subheadline)
+                        .foregroundStyle(Color.secondary)
+                }
+                Spacer()
+                if coordinator.wizardCapturing {
+                    ProgressView()
+                    Text("Capturing...")
+                        .font(.caption.bold())
+                        .foregroundStyle(Color.mint)
+                }
+            }
+
+            HStack(spacing: 14) {
+                Button {
+                    coordinator.captureCurrentWizardStep()
+                } label: {
+                    Label(
+                        coordinator.wizardCapturing ? "Hold Pose..." : "Capture Pose (0.6s)",
+                        systemImage: "checkmark.circle.fill"
+                    )
+                    .frame(minWidth: 200, minHeight: 46)
+                }
+                .disabled(coordinator.wizardCapturing)
+                .buttonStyle(.borderedProminent)
+                .tint(Color.mint)
+                .buttonBorderShape(.capsule)
+                .contentShape(Capsule())
+                .hoverEffect(.highlight)
+
+                Button {
+                    coordinator.skipCurrentWizardStep()
+                } label: {
+                    Text("Skip Step")
+                        .frame(minWidth: 110, minHeight: 46)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .contentShape(Capsule())
+                .hoverEffect(.highlight)
+
+                Button {
+                    coordinator.cancelCalibrationWizard()
+                } label: {
+                    Text("Cancel")
+                        .frame(minWidth: 96, minHeight: 46)
+                }
+                .buttonStyle(.bordered)
+                .tint(Color.red)
+                .buttonBorderShape(.capsule)
+                .contentShape(Capsule())
+                .hoverEffect(.highlight)
+            }
+        }
+        .padding(18)
+        .background(Color.mint.opacity(0.14), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 
     // MARK: - Header
@@ -364,20 +434,43 @@ public struct DashboardView: View {
                 )
             }
 
+            // Row 1: IP + Port + Stream button (plenty of room, never clipped!)
             HStack(spacing: 12) {
                 TextField("PC IP", text: $coordinator.targetHost)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 150)
+                    .frame(minWidth: 145)
                 TextField("Port", text: $coordinator.targetPortText)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 74)
+                    .frame(width: 80)
+                Button {
+                    coordinator.toggleUDP(!coordinator.udpEnabled)
+                } label: {
+                    Label(
+                        coordinator.udpEnabled ? "Stop Stream" : "Stream 90 Hz",
+                        systemImage: coordinator.udpEnabled ? "stop.fill" : "paperplane.fill"
+                    )
+                    .frame(minWidth: 148, minHeight: 46)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(coordinator.udpEnabled ? Color.red : Color.cyan)
+                .buttonBorderShape(.capsule)
+                .contentShape(Capsule())
+                .hoverEffect(.highlight)
+            }
+
+            // Row 2: Clear, un-squished port presets with explicit explanations
+            HStack(spacing: 12) {
+                Text("Port Preset:")
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
                 Button {
                     coordinator.targetPortText = "9095"
                     if coordinator.udpEnabled { coordinator.applyUDPSettings() }
                 } label: {
-                    Text("9095 VRCFT")
+                    Text("9095 · Direct VRCFT")
                         .font(.caption.bold())
-                        .padding(.horizontal, 10)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 14)
                         .frame(minHeight: 44)
                 }
                 .buttonStyle(.bordered)
@@ -390,9 +483,10 @@ public struct DashboardView: View {
                     coordinator.targetPortText = "9096"
                     if coordinator.udpEnabled { coordinator.applyUDPSettings() }
                 } label: {
-                    Text("9096 Deck")
+                    Text("9096 · PersonaDeck")
                         .font(.caption.bold())
-                        .padding(.horizontal, 10)
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 14)
                         .frame(minHeight: 44)
                 }
                 .buttonStyle(.bordered)
@@ -400,21 +494,7 @@ public struct DashboardView: View {
                 .buttonBorderShape(.capsule)
                 .contentShape(Capsule())
                 .hoverEffect(.highlight)
-
-                Button {
-                    coordinator.toggleUDP(!coordinator.udpEnabled)
-                } label: {
-                    Label(
-                        coordinator.udpEnabled ? "Stop" : "Stream 90 Hz",
-                        systemImage: coordinator.udpEnabled ? "stop.fill" : "paperplane.fill"
-                    )
-                    .frame(minWidth: 126, minHeight: 44)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(coordinator.udpEnabled ? Color.red : Color.cyan)
-                .buttonBorderShape(.capsule)
-                .contentShape(Capsule())
-                .hoverEffect(.highlight)
+                Spacer(minLength: 0)
             }
 
             HStack(spacing: 16) {
@@ -438,15 +518,26 @@ public struct DashboardView: View {
 
     private var controlsFooter: some View {
         VStack(spacing: 14) {
-            HStack(spacing: 16) {
+            primaryActionRow
+            tuningToggleRow
+            Text("Local LAN only: Persona frames stay in volatile on-device memory and are never recorded or uploaded.")
+                .font(.caption2)
+                .foregroundStyle(Color.secondary)
+        }
+        .padding(16)
+        .background(Color.black.opacity(0.18), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+
+    private var primaryActionRow: some View {
+        HStack(spacing: 14) {
                 Button {
                     coordinator.toggleTracking(!coordinator.trackingEnabled)
                 } label: {
                     Label(
-                        coordinator.trackingEnabled ? "Stop Persona Camera" : "Start Persona Camera",
+                        coordinator.trackingEnabled ? "Stop Persona" : "Start Persona",
                         systemImage: coordinator.trackingEnabled ? "video.slash.fill" : "video.fill"
                     )
-                    .frame(minWidth: 205, minHeight: 48)
+                    .frame(minWidth: 165, minHeight: 48)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(coordinator.trackingEnabled ? Color.orange : Color.green)
@@ -455,16 +546,16 @@ public struct DashboardView: View {
                 .hoverEffect(.highlight)
 
                 Button {
-                    coordinator.toggleSyntheticDemo(!coordinator.syntheticDemoMode)
+                    coordinator.startCalibrationWizard()
                 } label: {
                     Label(
-                        coordinator.syntheticDemoMode ? "Stop Demo Pattern" : "Synthetic Demo",
-                        systemImage: "waveform.path.ecg"
+                        coordinator.hasCustomCalibration ? "Recalibrate (7-Step)" : "Calibrate Face (7-Step)",
+                        systemImage: "slider.horizontal.3"
                     )
-                    .frame(minWidth: 175, minHeight: 48)
+                    .frame(minWidth: 205, minHeight: 48)
                 }
-                .buttonStyle(.bordered)
-                .tint(coordinator.syntheticDemoMode ? Color.purple : Color.primary)
+                .buttonStyle(.borderedProminent)
+                .tint(Color.mint)
                 .buttonBorderShape(.capsule)
                 .contentShape(Capsule())
                 .hoverEffect(.highlight)
@@ -472,22 +563,22 @@ public struct DashboardView: View {
                 Button {
                     coordinator.calibrateNeutralFace()
                 } label: {
-                    Label("Calibrate Neutral", systemImage: "face.dashed")
-                        .frame(minWidth: 180, minHeight: 48)
+                    Label("Quick Neutral", systemImage: "face.dashed")
+                        .frame(minWidth: 155, minHeight: 48)
                 }
                 .buttonStyle(.bordered)
-                .tint(Color.mint)
                 .buttonBorderShape(.capsule)
                 .contentShape(Capsule())
                 .hoverEffect(.highlight)
 
                 Button {
-                    coordinator.triggerManualBlinkTest()
+                    coordinator.resetAllToDefaults()
                 } label: {
-                    Label("Test Blink", systemImage: "eye.slash")
-                        .frame(minWidth: 135, minHeight: 48)
+                    Label("Reset Defaults", systemImage: "arrow.counterclockwise")
+                        .frame(minWidth: 160, minHeight: 48)
                 }
                 .buttonStyle(.bordered)
+                .tint(Color.orange)
                 .buttonBorderShape(.capsule)
                 .contentShape(Capsule())
                 .hoverEffect(.highlight)
@@ -512,10 +603,10 @@ public struct DashboardView: View {
                     }
                 } label: {
                     Label(
-                        coordinator.immersiveProbeOpen ? "Exit Immersive Probe" : "Immersive Probe + VOR",
+                        coordinator.immersiveProbeOpen ? "Exit Immersive" : "Immersive + VOR",
                         systemImage: coordinator.immersiveProbeOpen ? "xmark.circle" : "visionpro"
                     )
-                    .frame(minWidth: 215, minHeight: 48)
+                    .frame(minWidth: 175, minHeight: 48)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(coordinator.immersiveProbeOpen ? Color.red : Color.indigo)
@@ -523,12 +614,17 @@ public struct DashboardView: View {
                 .contentShape(Capsule())
                 .hoverEffect(.highlight)
             }
+    }
 
-            HStack(spacing: 14) {
-                togglePill("Mirror Flip", isOn: $coordinator.mirrorHorizontal) {
+    private var tuningToggleRow: some View {
+            HStack(spacing: 12) {
+                togglePill("Mirror", isOn: $coordinator.mirrorHorizontal) {
                     coordinator.applyCaptureSettings()
                 }
-                togglePill("ANE Bench", isOn: $coordinator.runANEBenchmark) {
+                togglePill("Demo", isOn: $coordinator.syntheticDemoMode) {
+                    coordinator.toggleSyntheticDemo(coordinator.syntheticDemoMode)
+                }
+                togglePill("ANE", isOn: $coordinator.runANEBenchmark) {
                     coordinator.applyCaptureSettings()
                 }
                 togglePill("Idle Gate", isOn: $coordinator.idleGateEnabled) {
@@ -537,12 +633,28 @@ public struct DashboardView: View {
                 togglePill("BlinkLatch", isOn: $coordinator.blinkLatchEnabled) {
                     coordinator.applySynthSettings()
                 }
-                togglePill("VOR Lock", isOn: $coordinator.vorLockEnabled) {
+                togglePill("VOR", isOn: $coordinator.vorLockEnabled) {
                     coordinator.applySynthSettings()
                 }
-                togglePill("Mic Plosive", isOn: $coordinator.micPlosiveEnabled) {
+                togglePill("Mic", isOn: $coordinator.micPlosiveEnabled) {
                     coordinator.toggleMicPlosive(coordinator.micPlosiveEnabled)
                 }
+                Button {
+                    coordinator.symmetryAssist = coordinator.symmetryAssist.next()
+                    coordinator.applyCaptureSettings()
+                } label: {
+                    Text(coordinator.symmetryAssist.label)
+                        .font(.caption.bold())
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 12)
+                        .frame(minHeight: 44)
+                }
+                .buttonStyle(.bordered)
+                .tint(Color.purple)
+                .buttonBorderShape(.capsule)
+                .contentShape(Capsule())
+                .hoverEffect(.highlight)
+
                 Button {
                     if coordinator.mouthGain < 1.1 {
                         coordinator.mouthGain = 1.25
@@ -555,6 +667,7 @@ public struct DashboardView: View {
                 } label: {
                     Text(String(format: "Mouth %.2fx", coordinator.mouthGain))
                         .font(.caption.bold().monospacedDigit())
+                        .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 12)
                         .frame(minHeight: 44)
                 }
@@ -564,13 +677,6 @@ public struct DashboardView: View {
                 .contentShape(Capsule())
                 .hoverEffect(.highlight)
             }
-
-            Text("Local LAN only: Persona frames stay in volatile on-device memory and are never recorded or uploaded.")
-                .font(.caption2)
-                .foregroundStyle(Color.secondary)
-        }
-        .padding(16)
-        .background(Color.black.opacity(0.18), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 
     // MARK: - Small Reusable Subviews
@@ -586,8 +692,9 @@ public struct DashboardView: View {
                     .frame(width: 8, height: 8)
                 Text(title)
                     .font(.caption.weight(.medium))
+                    .fixedSize(horizontal: true, vertical: false)
             }
-            .padding(.horizontal, 14)
+            .padding(.horizontal, 12)
             .frame(minHeight: 44)
         }
         .buttonStyle(.bordered)
