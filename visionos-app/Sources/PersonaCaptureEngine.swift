@@ -155,8 +155,7 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             for output in self.session.outputs { self.session.removeOutput(output) }
 
             // Section 5.1: Bind AVCaptureDevice.systemPreferredCamera (Persona virtual camera on visionOS)
-            guard let device = AVCaptureDevice.systemPreferredCamera
-                ?? AVCaptureDevice.default(for: .video) else {
+            guard let device = AVCaptureDevice.systemPreferredCamera else {
                 self.diagLock.withLock {
                     $0.isRunning = false
                     $0.lastError = "No systemPreferredCamera / Persona virtual camera available."
@@ -170,11 +169,7 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
                     self.session.addInput(input)
                 }
 
-                // Request 640x480 NV12 full-range IOSurface delivery
-                if self.session.canSetSessionPreset(.vga640x480) {
-                    self.session.sessionPreset = .vga640x480
-                }
-
+                // visionOS delivers Persona virtual camera at its native NV12 full-range IOSurface resolution
                 self.videoOutput.videoSettings = [
                     kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
                 ]
@@ -301,11 +296,13 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         lastPublishedObs = obs
         tripleBuffer.publish(obs)
 
+        let faceDetected = obs.flags.contains(.faceValid)
+        let total = frameCounter
         diagLock.withLock {
             $0.lumaDelta = lumaDelta
             $0.idleGateActive = false
-            $0.faceDetected = obs.flags.contains(.faceValid)
-            $0.totalFrames = frameCounter
+            $0.faceDetected = faceDetected
+            $0.totalFrames = total
         }
     }
 

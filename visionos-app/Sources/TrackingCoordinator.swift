@@ -287,10 +287,15 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
             .cheekSquintRight, .lipPuckerUpperRight, .lipFunnelUpperRight,
             .mouthFrownRight, .mouthPressRight
         ]
-        return tracked.map { ($0.displayName, $0.rawValue < weights.count ? weights[$0.rawValue] : 0) }
-            .sorted { $0.value > $1.value }
-            .prefix(8)
-            .map { $0 }
+        var pairs: [(name: String, value: Float)] = []
+        pairs.reserveCapacity(tracked.count)
+        for key in tracked {
+            let idx = key.rawValue
+            let val: Float = idx < weights.count ? weights[idx] : 0
+            pairs.append((name: key.displayName, value: val))
+        }
+        pairs.sort { $0.value > $1.value }
+        return Array(pairs.prefix(8))
     }
 }
 

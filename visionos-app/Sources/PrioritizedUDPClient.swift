@@ -86,11 +86,14 @@ public final class PrioritizedUDPClient {
         _ = fcntl(sock, F_SETFL, flags | O_NONBLOCK)
 
         // Map socket to Wi-Fi WMM AC_VO hardware voice queue
-        var trafficClass: Int32 = Int32(SO_TC_VO)
+        // Darwin XNU <sys/socket.h>: SO_TRAFFIC_CLASS = 0x1086, SO_TC_VO = 600
+        let kSO_TRAFFIC_CLASS: Int32 = 0x1086
+        let kSO_TC_VO: Int32 = 600
+        var trafficClass: Int32 = kSO_TC_VO
         let tcResult = setsockopt(
             sock,
             SOL_SOCKET,
-            SO_TRAFFIC_CLASS,
+            kSO_TRAFFIC_CLASS,
             &trafficClass,
             socklen_t(MemoryLayout<Int32>.size)
         )
