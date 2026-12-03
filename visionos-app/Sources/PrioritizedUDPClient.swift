@@ -26,14 +26,17 @@ public struct UDPTransportStats: Sendable {
 /// plus 2 Hz JSON profiling/diagnostics telemetry to `host:9097`, and listens for
 /// tiny 1 Hz `PVRC_ACK` heartbeats back from PC VRCFT / PersonaDeck / DiagMonitor!
 public final class PrioritizedUDPClient {
-    private var fd: Int32 = -1
-    private var destAddr = sockaddr_in()
-    private var diagFd: Int32 = -1
-    private var diagAddr = sockaddr_in()
+    private struct SocketState {
+        var fd: Int32 = -1
+        var destAddr = sockaddr_in()
+        var diagFd: Int32 = -1
+        var diagAddr = sockaddr_in()
+        var lastAckTime: TimeInterval = -100
+    }
+    private let socketLock = OSAllocatedUnfairLock(initialState: SocketState())
     private var sequence: UInt32 = 0
     private var packetBuffer: [UInt8] = Array(repeating: 0, count: UEKey.packetByteCount)
     private var ackScratch: [UInt8] = Array(repeating: 0, count: 64)
-    private var lastAckTime: TimeInterval = -100
     private var permissionProbe: NWConnection?
 
     private let lock = OSAllocatedUnfairLock(initialState: UDPTransportStats())
@@ -53,7 +56,8 @@ public final class PrioritizedUDPClient {
 
     public func currentStats() -> UDPTransportStats {
         let now = CACurrentMediaTime()
-        let linked = (now - lastAckTime) < 4.5
+        let lastAck = socketLock.withLock { $0.lastAckTime }
+        let linked = (now - lastAck) < 4.5
         return lock.withLock { s in
             var copy = s
             copy.pcLinked = linked
@@ -76,8 +80,10 @@ public final class PrioritizedUDPClient {
         guard sock >= 0 else { return }
         let flags = fcntl(sock, F_GETFL, 0)
         _ = fcntl(sock, F_SETFL, flags | O_NONBLOCK)
-        self.diagFd = sock
-        self.diagAddr = addr
+        socketLock.withLock {
+            $0.diagFd = sock
+            $0.diagAddr = addr
+        }
         lock.withLock {
             $0.host = host
             $0.diagPort = diagPort
@@ -154,8 +160,10 @@ public final class PrioritizedUDPClient {
             socklen_t(MemoryLayout<Int32>.size)
         )
 
-        self.fd = sock
-        self.destAddr = addr
+        socketLock.withLock {
+            $0.fd = sock
+            $0.destAddr = addr
+        }
         lock.withLock {
             $0.wmmVoiceQueueActive = (tcResult == 0)
             $0.dscpEFActive = (tosResult == 0)
@@ -194,9 +202,11 @@ public final class PrioritizedUDPClient {
     }
 
     public func closeSocket() {
-        if fd >= 0 {
-            Darwin.close(fd)
-            fd = -1
+        socketLock.withLock { state in
+            if state.fd >= 0 {
+                Darwin.close(state.fd)
+                state.fd = -1
+            }
         }
         lock.withLock {
             $0.wmmVoiceQueueActive = false
@@ -205,20 +215,38 @@ public final class PrioritizedUDPClient {
     }
 
     private func closeDiagSocket() {
-        if diagFd >= 0 {
-            Darwin.close(diagFd)
-            diagFd = -1
+        socketLock.withLock { state in
+            if state.diagFd >= 0 {
+                Darwin.close(state.diagFd)
+                state.diagFd = -1
+            }
         }
     }
 
     /// Non-blocking drain of any tiny `PVRC_ACK:<source>` replies from PC VRCFT / PersonaDeck / DiagMonitor.
     public func pollAck(now: TimeInterval) {
-        drainAckFrom(socketFd: fd, now: now)
-        drainAckFrom(socketFd: diagFd, now: now)
+        var matchedSource: String? = nil
+        socketLock.withLock { state in
+            if let s = drainAckLocked(socketFd: state.fd) {
+                state.lastAckTime = now
+                matchedSource = s
+            }
+            if let s = drainAckLocked(socketFd: state.diagFd) {
+                state.lastAckTime = now
+                matchedSource = s
+            }
+        }
+        if let src = matchedSource {
+            lock.withLock {
+                $0.pcLinked = true
+                $0.pcLinkSource = src.isEmpty ? "PC" : src
+            }
+        }
     }
 
-    private func drainAckFrom(socketFd: Int32, now: TimeInterval) {
-        guard socketFd >= 0 else { return }
+    private func drainAckLocked(socketFd: Int32) -> String? {
+        guard socketFd >= 0 else { return nil }
+        var matched: String? = nil
         var attempts = 0
         while attempts < 4 {
             attempts += 1
@@ -227,32 +255,31 @@ public final class PrioritizedUDPClient {
             }
             if n <= 0 { break }
             if n >= 8, let text = String(bytes: ackScratch.prefix(n), encoding: .utf8), text.hasPrefix("PVRC_ACK") {
-                lastAckTime = now
                 let parts = text.split(separator: ":")
-                let src = parts.count >= 2 ? String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines) : "PC"
-                lock.withLock {
-                    $0.pcLinked = true
-                    $0.pcLinkSource = src.isEmpty ? "PC" : src
-                }
+                matched = parts.count >= 2 ? String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines) : "PC"
             }
         }
+        return matched
     }
 
     /// Sends a lightweight JSON profiling & diagnostics snapshot to `host:9097` (non-blocking, ~2 Hz).
     public func sendDiagnosticJSON(_ data: Data) {
-        guard diagFd >= 0, !data.isEmpty, data.count <= 1400 else { return }
-        var addrCopy = diagAddr
-        let sent: Int = data.withUnsafeBytes { rawBuf in
-            withUnsafePointer(to: &addrCopy) { addrPtr in
-                addrPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                    Darwin.sendto(
-                        diagFd,
-                        rawBuf.baseAddress,
-                        rawBuf.count,
-                        0,
-                        saPtr,
-                        socklen_t(MemoryLayout<sockaddr_in>.size)
-                    )
+        guard !data.isEmpty, data.count <= 1400 else { return }
+        let sent: Int = socketLock.withLock { state in
+            guard state.diagFd >= 0 else { return -1 }
+            var addrCopy = state.diagAddr
+            return data.withUnsafeBytes { rawBuf in
+                withUnsafePointer(to: &addrCopy) { addrPtr in
+                    addrPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                        Darwin.sendto(
+                            state.diagFd,
+                            rawBuf.baseAddress,
+                            rawBuf.count,
+                            0,
+                            saPtr,
+                            socklen_t(MemoryLayout<sockaddr_in>.size)
+                        )
+                    }
                 }
             }
         }
@@ -263,7 +290,6 @@ public final class PrioritizedUDPClient {
 
     /// Packs and transmits one 108-byte Unified Expressions datagram without heap allocation.
     public func sendFrame(flags: TrackingStatusFlags, ueWeights: [Float]) {
-        guard fd >= 0 else { return }
         let isEnabled = lock.withLock { $0.enabled }
         guard isEnabled else { return }
 
@@ -275,26 +301,30 @@ public final class PrioritizedUDPClient {
             into: &packetBuffer
         )
 
-        var addrCopy = destAddr
-        let sent: Int = packetBuffer.withUnsafeBytes { rawBuf in
-            withUnsafePointer(to: &addrCopy) { addrPtr in
-                addrPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                    Darwin.sendto(
-                        fd,
-                        rawBuf.baseAddress,
-                        UEKey.packetByteCount,
-                        0,
-                        saPtr,
-                        socklen_t(MemoryLayout<sockaddr_in>.size)
-                    )
+        let (sent, err): (Int, Int32) = socketLock.withLock { state in
+            guard state.fd >= 0 else { return (-2, 0) }
+            var addrCopy = state.destAddr
+            let n = packetBuffer.withUnsafeBytes { rawBuf in
+                withUnsafePointer(to: &addrCopy) { addrPtr in
+                    addrPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                        Darwin.sendto(
+                            state.fd,
+                            rawBuf.baseAddress,
+                            UEKey.packetByteCount,
+                            0,
+                            saPtr,
+                            socklen_t(MemoryLayout<sockaddr_in>.size)
+                        )
+                    }
                 }
             }
+            return (n, n == UEKey.packetByteCount ? 0 : errno)
         }
 
+        if sent == -2 { return }
         if sent == UEKey.packetByteCount {
             lock.withLock { $0.packetsSent += 1 }
         } else {
-            let err = errno
             lock.withLock {
                 $0.sendErrors += 1
                 if err != EAGAIN && err != EWOULDBLOCK {

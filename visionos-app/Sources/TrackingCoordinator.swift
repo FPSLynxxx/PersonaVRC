@@ -244,6 +244,11 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
         let tickUs = (CACurrentMediaTime() - now) * 1_000_000.0
         emaSynthTickUs = emaSynthTickUs == 0 ? tickUs : (emaSynthTickUs * 0.90 + tickUs * 0.10)
 
+        // Stalled-camera watchdog (~every 2s): recovers silently stalled visionOS Persona sessions automatically!
+        if synthTickCount % 180 == 0 && captureEngine.isSessionStalled(now: now) {
+            captureEngine.restartSession()
+        }
+
         // Poll PC ACK heartbeats & send lightweight 2 Hz JSON diagnostics + profiling to PC:9097!
         if synthTickCount % 45 == 0 {
             udpClient.pollAck(now: now)
@@ -325,6 +330,11 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
         }
     }
 
+    private static func safeRound(_ v: Double, scale: Double = 100.0) -> Double {
+        guard v.isFinite else { return 0.0 }
+        return (v * scale).rounded() / scale
+    }
+
     private static func encodeDiagnosticsJSON(
         now: TimeInterval,
         tick: UInt64,
@@ -344,21 +354,24 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
         let d = cap.debug
         var topMap: [String: Double] = [:]
         for item in topUE.prefix(8) {
-            topMap[item.name] = (Double(item.value) * 100.0).rounded() / 100.0
+            topMap[item.name] = safeRound(Double(item.value), scale: 100.0)
         }
         let payload: [String: Any] = [
-            "t": (now * 100.0).rounded() / 100.0,
+            "t": safeRound(now, scale: 100.0),
             "tick": tick,
             "perf": [
-                "cam_fps": (cap.captureFPS * 10.0).rounded() / 10.0,
-                "synth_fps": (synthFPS * 10.0).rounded() / 10.0,
-                "vision_ms": (cap.visionMs * 100.0).rounded() / 100.0,
-                "probe_ms": (cap.probeMs * 100.0).rounded() / 100.0,
-                "loop_a_ms": (cap.loopATotalMs * 100.0).rounded() / 100.0,
-                "loop_a_p95": (cap.loopAP95Ms * 100.0).rounded() / 100.0,
-                "synth_us": synthUs.rounded(),
-                "ane_p50_ms": (aneP50Ms * 100.0).rounded() / 100.0,
-                "mem_mb": (memMB * 10.0).rounded() / 10.0,
+                "cam_fps": safeRound(cap.captureFPS, scale: 10.0),
+                "cam_run": cap.isRunning,
+                "face": cap.faceDetected,
+                "int": cap.interruptionReason,
+                "synth_fps": safeRound(synthFPS, scale: 10.0),
+                "vision_ms": safeRound(cap.visionMs, scale: 100.0),
+                "probe_ms": safeRound(cap.probeMs, scale: 100.0),
+                "loop_a_ms": safeRound(cap.loopATotalMs, scale: 100.0),
+                "loop_a_p95": safeRound(cap.loopAP95Ms, scale: 100.0),
+                "synth_us": safeRound(synthUs, scale: 1.0),
+                "ane_p50_ms": safeRound(aneP50Ms, scale: 100.0),
+                "mem_mb": safeRound(memMB, scale: 10.0),
                 "thermal": thermal,
                 "udp_sent": udp.packetsSent,
                 "udp_err": udp.sendErrors,
@@ -369,43 +382,45 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
                 "active": isCalibrated,
                 "gaze": gazeCalibrated,
                 "mask": cfg.calibratedStepsMask,
+                "cap": cap.calibrationSamplesCaptured,
                 "per_eye": cfg.perEyeGazeEnabled,
                 "smooth": cfg.smoothingLevel.rawValue,
                 "bite_cancel": d.biteCancelEnabled,
-                "bite_asym": (Double(d.restingBiteAsym) * 100.0).rounded() / 100.0
+                "bite_asym": safeRound(Double(d.restingBiteAsym), scale: 100.0)
             ],
             "tongue": [
-                "pink": (Double(d.tonguePinkRatio) * 100.0).rounded() / 100.0,
-                "in": (Double(d.tongueInnerPink) * 100.0).rounded() / 100.0,
-                "out": (Double(d.tongueOuterPink) * 100.0).rounded() / 100.0,
+                "pink": safeRound(Double(d.tonguePinkRatio), scale: 100.0),
+                "in": safeRound(Double(d.tongueInnerPink), scale: 100.0),
+                "out": safeRound(Double(d.tongueOuterPink), scale: 100.0),
                 "rgb": [d.tongueMeanR, d.tongueMeanG, d.tongueMeanB],
                 "red": d.tongueMeanRedness,
-                "flr": (Double(d.tongueFloor) * 100.0).rounded() / 100.0,
-                "pk": (Double(d.tonguePeak) * 100.0).rounded() / 100.0,
+                "flr": safeRound(Double(d.tongueFloor), scale: 100.0),
+                "pk": safeRound(Double(d.tonguePeak), scale: 100.0),
                 "gate": d.tongueGateOpen,
-                "val": (Double(d.tongueOut) * 100.0).rounded() / 100.0
+                "val": safeRound(Double(d.tongueOut), scale: 100.0)
             ],
             "cheeks": [
-                "exp_r": (Double(d.cheekExpandRPct) * 10.0).rounded() / 10.0,
-                "exp_l": (Double(d.cheekExpandLPct) * 10.0).rounded() / 10.0,
-                "sh_r": (Double(d.cheekShadeDeltaR) * 100.0).rounded() / 100.0,
-                "sh_l": (Double(d.cheekShadeDeltaL) * 100.0).rounded() / 100.0,
-                "puff_r": (Double(d.cheekPuffR) * 100.0).rounded() / 100.0,
-                "puff_l": (Double(d.cheekPuffL) * 100.0).rounded() / 100.0,
-                "suck_r": (Double(d.cheekSuckR) * 100.0).rounded() / 100.0,
-                "suck_l": (Double(d.cheekSuckL) * 100.0).rounded() / 100.0
+                "exp_r": safeRound(Double(d.cheekExpandRPct), scale: 10.0),
+                "exp_l": safeRound(Double(d.cheekExpandLPct), scale: 10.0),
+                "sh_r": safeRound(Double(d.cheekShadeDeltaR), scale: 100.0),
+                "sh_l": safeRound(Double(d.cheekShadeDeltaL), scale: 100.0),
+                "puff_r": safeRound(Double(d.cheekPuffR), scale: 100.0),
+                "puff_l": safeRound(Double(d.cheekPuffL), scale: 100.0),
+                "suck_r": safeRound(Double(d.cheekSuckR), scale: 100.0),
+                "suck_l": safeRound(Double(d.cheekSuckL), scale: 100.0)
             ],
             "gaze": [
                 "state": frame.state.rawValue,
-                "yr": (Double(frame.yawRightDeg) * 10.0).rounded() / 10.0,
-                "pr": (Double(frame.pitchRightDeg) * 10.0).rounded() / 10.0,
-                "yl": (Double(frame.yawLeftDeg) * 10.0).rounded() / 10.0,
-                "pl": (Double(frame.pitchLeftDeg) * 10.0).rounded() / 10.0,
-                "dnx_r": (Double(d.downCrossXRight) * 100.0).rounded() / 100.0,
-                "dnx_l": (Double(d.downCrossXLeft) * 100.0).rounded() / 100.0
+                "yr": safeRound(Double(frame.yawRightDeg), scale: 10.0),
+                "pr": safeRound(Double(frame.pitchRightDeg), scale: 10.0),
+                "yl": safeRound(Double(frame.yawLeftDeg), scale: 10.0),
+                "pl": safeRound(Double(frame.pitchLeftDeg), scale: 10.0),
+                "dnx_r": safeRound(Double(d.downCrossXRight), scale: 100.0),
+                "dnx_l": safeRound(Double(d.downCrossXLeft), scale: 100.0)
             ],
             "top": topMap
         ]
+        guard JSONSerialization.isValidJSONObject(payload) else { return nil }
         return try? JSONSerialization.data(withJSONObject: payload, options: [])
     }
 
@@ -571,12 +586,14 @@ public final class TrackingCoordinator: ObservableObject {
     @Published public var showStepPicker: Bool = false
     @Published public var wizardCountdown: Int = 0
     @Published public var wizardCapturing: Bool = false
+    @Published public var wizardWaitingForCamera: Bool = false
     @Published public var quickNeutralCountdown: Int = 0
     @Published public var hasCustomCalibration: Bool = false
     @Published public var hasGazeCalibration: Bool = false
     @Published public var immersiveProbeOpen: Bool = false
     @Published public var hudLiveEnabled: Bool = true
-    public var mainWindowOpen: Bool = false
+    public var activeMainWindowCount: Int = 0
+    public var mainWindowOpen: Bool { activeMainWindowCount > 0 }
 
     public let live = LiveTelemetryStore()
     public let previewStore = PreviewImageStore()
@@ -664,7 +681,7 @@ public final class TrackingCoordinator: ObservableObject {
         }
         runtime.onTelemetrySnapshot = { [weak self] snap in
             Task { @MainActor [weak self] in
-                guard let self, self.hudLiveEnabled else { return }
+                guard let self, (self.hudLiveEnabled || self.activeWizardStep != nil) else { return }
                 self.live.telemetry = snap
             }
         }
@@ -711,17 +728,32 @@ public final class TrackingCoordinator: ObservableObject {
 
     /// Seamlessly resumes Persona camera if the app returns to foreground after sleep or another Full Space app.
     public func handleForegroundResume() {
-        if trackingEnabled && !telemetry.capture.isRunning {
+        guard trackingEnabled else { return }
+        let diag = runtime.captureEngine.currentDiagnostics()
+        if !diag.isRunning {
             applyCaptureSettings()
             runtime.captureEngine.start()
+        } else if runtime.captureEngine.isSessionStalled(now: CACurrentMediaTime()) {
+            runtime.captureEngine.restartSession()
         }
+    }
+
+    public func retryCameraNow() {
+        trackingEnabled = true
+        applyCaptureSettings()
+        runtime.captureEngine.restartSession(force: true)
     }
 
     public func toggleTracking(_ enabled: Bool) {
         trackingEnabled = enabled
         if enabled {
             applyCaptureSettings()
-            runtime.captureEngine.start()
+            // Wait 120 ms so SwiftUI commits `.cameraAnchor(isActive: true)` BEFORE AVCaptureSession starts!
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(120))
+                guard let self, self.trackingEnabled else { return }
+                self.runtime.captureEngine.start()
+            }
         } else {
             runtime.captureEngine.stop()
             previewStore.previewImage = nil
@@ -834,8 +866,25 @@ public final class TrackingCoordinator: ObservableObject {
         wizardTimerTask?.cancel()
         let ticks: [Int] = step.isFastGazeStep ? [2, 1] : [3, 2, 1]
         wizardCountdown = ticks.first ?? 3
+        wizardWaitingForCamera = false
         wizardTimerTask = Task { @MainActor [weak self] in
             guard let self else { return }
+
+            // Wait up to 3.5 s for live Persona camera + face lock before starting Step 1 countdown
+            if !self.runtime.captureEngine.currentDiagnostics().faceDetected {
+                self.wizardWaitingForCamera = true
+                for attempt in 0..<14 {
+                    guard !Task.isCancelled, self.activeWizardStep == step else { return }
+                    let diag = self.runtime.captureEngine.currentDiagnostics()
+                    if diag.faceDetected { break }
+                    if attempt == 6 && (!diag.isRunning || self.runtime.captureEngine.isSessionStalled(now: CACurrentMediaTime())) {
+                        self.runtime.captureEngine.restartSession()
+                    }
+                    try? await Task.sleep(for: .milliseconds(250))
+                }
+                self.wizardWaitingForCamera = false
+            }
+
             for tick in ticks {
                 guard !Task.isCancelled, self.activeWizardStep == step else { return }
                 self.wizardCountdown = tick
@@ -847,6 +896,14 @@ public final class TrackingCoordinator: ObservableObject {
             self.wizardCapturing = true
             AudioServicesPlaySystemSound(1113) // Capture start tone
             self.runtime.captureEngine.captureCalibrationStep(step)
+
+            // Safety stall watchdog: if 18 frames haven't completed within 4.0s, auto-kick the camera!
+            try? await Task.sleep(for: .milliseconds(4000))
+            guard !Task.isCancelled, self.activeWizardStep == step, self.wizardCapturing else { return }
+            let diag = self.runtime.captureEngine.currentDiagnostics()
+            if !diag.isRunning || !diag.faceDetected || self.runtime.captureEngine.isSessionStalled(now: CACurrentMediaTime()) {
+                self.runtime.captureEngine.restartSession()
+            }
         }
     }
 
@@ -854,6 +911,7 @@ public final class TrackingCoordinator: ObservableObject {
         wizardTimerTask?.cancel()
         runtime.captureEngine.cancelCalibrationStep()
         wizardCapturing = false
+        wizardWaitingForCamera = false
         wizardCountdown = 0
         let nextStep: CalibrationStep?
         if wizardSingleStepMode {
@@ -883,6 +941,7 @@ public final class TrackingCoordinator: ObservableObject {
         quickNeutralTask?.cancel()
         runtime.captureEngine.cancelCalibrationStep()
         wizardCapturing = false
+        wizardWaitingForCamera = false
         wizardCountdown = 0
         quickNeutralCountdown = 0
         wizardGazeOnlyMode = false

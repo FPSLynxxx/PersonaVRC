@@ -120,9 +120,8 @@ public struct ImmersiveProbeView: View {
             anchorDriver.detach()
             hudDragDriver.detach()
             coordinator.detachWorldTrackingForImmersive()
-            // Reopen the main Dashboard window ONLY if it was dismissed (never spawn a duplicate menu!)
-            if !coordinator.mainWindowOpen {
-                coordinator.mainWindowOpen = true
+            // Reopen the main Dashboard window ONLY if no main window is currently open (never spawn a duplicate!)
+            if coordinator.activeMainWindowCount == 0 {
                 openWindow(id: "main")
             }
         }

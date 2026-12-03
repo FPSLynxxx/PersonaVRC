@@ -88,6 +88,9 @@ public struct CaptureDiagnostics: Sendable {
     public var lastError: String? = nil
     public var isCustomCalibrated: Bool = false
     public var gazeCalibrated: Bool = false
+    public var calibrationSamplesCaptured: Int = 0
+    public var calibrationSamplesTarget: Int = 18
+    public var lastSampleTimestamp: TimeInterval = 0
     public var visionMs: Double = 0
     public var probeMs: Double = 0
     public var loopATotalMs: Double = 0
@@ -117,9 +120,7 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
     // Reusable 224x224 BGRA CVPixelBuffer for Core ML ANE input
     private var cropPixelBuffer: CVPixelBuffer?
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
-
-    // Reusable Vision sequence request handler
-    private let visionHandler = VNSequenceRequestHandler()
+    private let restartThrottleLock = OSAllocatedUnfairLock(initialState: TimeInterval(0))
 
     // Mutable settings protected by lightweight lock
     private struct Config {
@@ -345,6 +346,10 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
     }
 
     public func captureCalibrationStep(_ step: CalibrationStep) {
+        diagLock.withLock {
+            $0.calibrationSamplesCaptured = 0
+            $0.calibrationSamplesTarget = 18
+        }
         configLock.withLock {
             $0.activeCalibrationStep = step
             $0.calibrationSamplesRemaining = 18 // ~0.6s @ 30 Hz
@@ -352,9 +357,45 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
     }
 
     public func cancelCalibrationStep() {
+        diagLock.withLock { $0.calibrationSamplesCaptured = 0 }
         configLock.withLock {
             $0.activeCalibrationStep = nil
             $0.calibrationSamplesRemaining = 0
+        }
+    }
+
+    /// Returns true if the camera session is supposed to be running but hasn't delivered a frame in > 3.0s.
+    public func isSessionStalled(now: TimeInterval) -> Bool {
+        let diag = diagLock.withLock { $0 }
+        guard diag.isRunning else { return false }
+        let lastRestart = restartThrottleLock.withLock { $0 }
+        if diag.lastSampleTimestamp <= 0 {
+            return (now - lastRestart) > 3.5
+        }
+        return (now - diag.lastSampleTimestamp) > 3.0
+    }
+
+    /// Cleanly tears down and restarts `AVCaptureSession` to recover from a silent visionOS Persona stall.
+    public func restartSession(force: Bool = false) {
+        let now = CACurrentMediaTime()
+        let allowed = restartThrottleLock.withLock { last -> Bool in
+            if !force && (now - last) <= 3.5 { return false }
+            last = now
+            return true
+        }
+        guard allowed else { return }
+        perceptionQueue.async { [weak self] in
+            guard let self else { return }
+            if self.session.isRunning {
+                self.session.stopRunning()
+            }
+            self.diagLock.withLock {
+                $0.isRunning = false
+                $0.captureFPS = 0
+                $0.faceDetected = false
+                $0.interruptionReason = "Recovering..."
+            }
+            self.configureAndRunSessionLocked()
         }
     }
 
@@ -380,7 +421,13 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
     }
 
     public func currentDiagnostics() -> CaptureDiagnostics {
-        diagLock.withLock { $0 }
+        let now = CACurrentMediaTime()
+        var copy = diagLock.withLock { $0 }
+        if copy.isRunning && copy.lastSampleTimestamp > 0 && (now - copy.lastSampleTimestamp) > 1.5 {
+            copy.captureFPS = 0
+            copy.faceDetected = false
+        }
+        return copy
     }
 
     // MARK: - Lifecycle
@@ -423,66 +470,72 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
     }
 
     private func configureAndRunSession() {
+        let now = CACurrentMediaTime()
+        restartThrottleLock.withLock { $0 = now }
         perceptionQueue.async { [weak self] in
-            guard let self else { return }
-            if self.session.isRunning { return }
+            self?.configureAndRunSessionLocked()
+        }
+    }
 
-            self.session.beginConfiguration()
+    private func configureAndRunSessionLocked() {
+        if self.session.isRunning { return }
 
-            // Clear any previous inputs/outputs on restart
-            for input in self.session.inputs { self.session.removeInput(input) }
-            for output in self.session.outputs { self.session.removeOutput(output) }
+        self.session.beginConfiguration()
 
-            // Section 5.1: Bind AVCaptureDevice.systemPreferredCamera (Persona virtual camera on visionOS)
-            guard let device = AVCaptureDevice.systemPreferredCamera else {
-                self.session.commitConfiguration()
-                self.diagLock.withLock {
-                    $0.isRunning = false
-                    $0.lastError = "No systemPreferredCamera / Persona virtual camera available."
-                }
-                return
-            }
+        // Clear any previous inputs/outputs on restart
+        for input in self.session.inputs { self.session.removeInput(input) }
+        for output in self.session.outputs { self.session.removeOutput(output) }
 
-            do {
-                let input = try AVCaptureDeviceInput(device: device)
-                if self.session.canAddInput(input) {
-                    self.session.addInput(input)
-                }
-
-                // Proven visionOS Persona virtual camera format (matches alvr-visionos CameraView.swift)
-                self.videoOutput.videoSettings = [
-                    kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
-                ]
-                self.videoOutput.alwaysDiscardsLateVideoFrames = true
-                self.videoOutput.setSampleBufferDelegate(self, queue: self.perceptionQueue)
-
-                if self.session.canAddOutput(self.videoOutput) {
-                    self.session.addOutput(self.videoOutput)
-                }
-
-                self.diagLock.withLock {
-                    $0.cameraName = device.localizedName
-                    $0.lastError = nil
-                }
-            } catch {
-                self.session.commitConfiguration()
-                self.diagLock.withLock {
-                    $0.isRunning = false
-                    $0.lastError = "AVCapture setup failed: \(error.localizedDescription)"
-                }
-                return
-            }
-
-            // CRITICAL: commitConfiguration() MUST finish BEFORE startRunning() (otherwise AVFCapture throws NSGenericException!)
+        // Section 5.1: Bind AVCaptureDevice.systemPreferredCamera (Persona virtual camera on visionOS)
+        guard let device = AVCaptureDevice.systemPreferredCamera else {
             self.session.commitConfiguration()
-            self.session.startRunning()
-            self.fpsWindowStart = CACurrentMediaTime()
-            self.fpsWindowFrames = 0
             self.diagLock.withLock {
-                $0.isRunning = self.session.isRunning
-                $0.isInterrupted = false
-                $0.interruptionReason = "Active"
+                $0.isRunning = false
+                $0.lastError = "No systemPreferredCamera / Persona virtual camera available."
             }
+            return
+        }
+
+        do {
+            let input = try AVCaptureDeviceInput(device: device)
+            if self.session.canAddInput(input) {
+                self.session.addInput(input)
+            }
+
+            // Proven visionOS Persona virtual camera format (matches alvr-visionos CameraView.swift)
+            self.videoOutput.videoSettings = [
+                kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
+            ]
+            self.videoOutput.alwaysDiscardsLateVideoFrames = true
+            self.videoOutput.setSampleBufferDelegate(self, queue: self.perceptionQueue)
+
+            if self.session.canAddOutput(self.videoOutput) {
+                self.session.addOutput(self.videoOutput)
+            }
+
+            self.diagLock.withLock {
+                $0.cameraName = device.localizedName
+                $0.lastError = nil
+            }
+        } catch {
+            self.session.commitConfiguration()
+            self.diagLock.withLock {
+                $0.isRunning = false
+                $0.lastError = "AVCapture setup failed: \(error.localizedDescription)"
+            }
+            return
+        }
+
+        // CRITICAL: commitConfiguration() MUST finish BEFORE startRunning() (otherwise AVFCapture throws NSGenericException!)
+        self.session.commitConfiguration()
+        self.session.startRunning()
+        self.fpsWindowStart = CACurrentMediaTime()
+        self.fpsWindowFrames = 0
+        self.diagLock.withLock {
+            $0.isRunning = self.session.isRunning
+            $0.isInterrupted = false
+            $0.interruptionReason = "Active"
+            $0.lastSampleTimestamp = CACurrentMediaTime()
         }
     }
 
@@ -590,6 +643,7 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             if skipANE { $0.idleSkippedFrames += 1 }
             $0.faceDetected = faceDetected
             $0.totalFrames = total
+            $0.lastSampleTimestamp = now
             $0.visionMs = vMs
             $0.probeMs = pMs
             $0.loopATotalMs = lMs
@@ -673,13 +727,21 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         request.revision = VNDetectFaceLandmarksRequestRevision3
         request.usesCPUOnly = false
 
+        // Use per-frame VNImageRequestHandler inside autoreleasepool (Apple recommended for face landmarks):
+        // prevents VNSequenceRequestHandler state wedging after camera restarts & keeps memory flat!
         let orientation: CGImagePropertyOrientation = mirrorHorizontal ? .upMirrored : .up
         let tVision0 = CACurrentMediaTime()
-        do {
-            try visionHandler.perform([request], on: pixelBuffer, orientation: orientation)
-        } catch {
-            return obs
+        var visionOK = false
+        autoreleasepool {
+            let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: orientation, options: [:])
+            do {
+                try handler.perform([request])
+                visionOK = true
+            } catch {
+                visionOK = false
+            }
         }
+        guard visionOK else { return obs }
         let vElapsedMs = (CACurrentMediaTime() - tVision0) * 1000.0
         emaVisionMs = emaVisionMs == 0 ? vElapsedMs : (emaVisionMs * 0.85 + vElapsedMs * 0.15)
 
@@ -1411,6 +1473,8 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             return rem
         }
         guard remaining >= 0 else { return }
+        let captured = max(1, 18 - remaining)
+        diagLock.withLock { $0.calibrationSamplesCaptured = captured }
 
         let isFirst = (remaining == 17)
         let a: Float = isFirst ? 1.0 : 0.22

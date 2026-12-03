@@ -28,10 +28,20 @@ public struct DashboardView: View {
         // `ImmersiveProbeView`'s head-tracked anchor whenever ImmersiveProbe is open.
         .cameraAnchor(isActive: !coordinator.immersiveProbeOpen && coordinator.trackingEnabled)
         .onAppear {
-            coordinator.mainWindowOpen = true
+            coordinator.activeMainWindowCount += 1
+            if coordinator.activeMainWindowCount > 1 {
+                dismissWindow()
+                return
+            }
+            if coordinator.trackingEnabled {
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(600))
+                    coordinator.handleForegroundResume()
+                }
+            }
         }
         .onDisappear {
-            coordinator.mainWindowOpen = false
+            coordinator.activeMainWindowCount = max(0, coordinator.activeMainWindowCount - 1)
         }
     }
 
@@ -231,23 +241,31 @@ public struct DashboardView: View {
                     .padding(.vertical, 8)
                 }
 
-                Text(
-                    coordinator.wizardCapturing
-                        ? "Hold steady — capturing 18 frames..."
-                        : (pos == .center
-                            ? "Hands-free auto-capture: look dead-center at the dot (chime cues Eyes Shut)"
-                            : "Keep your head facing forward — move ONLY your eyes to the glowing edge dot!")
+                LiveCalibrationStatusStrip(
+                    live: coordinator.live,
+                    waitingForCamera: coordinator.wizardWaitingForCamera,
+                    capturing: coordinator.wizardCapturing,
+                    isCenter: pos == .center
                 )
-                .font(.subheadline)
-                .foregroundStyle(coordinator.wizardCapturing ? Color.green : Color.secondary)
-                .multilineTextAlignment(.center)
 
-                HStack(spacing: 16) {
+                HStack(spacing: 14) {
+                    Button {
+                        coordinator.retryCameraNow()
+                    } label: {
+                        Label("Retry Cam", systemImage: "arrow.clockwise")
+                            .frame(minWidth: 124, minHeight: 46)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(Color.cyan)
+                    .buttonBorderShape(.capsule)
+                    .contentShape(Capsule())
+                    .hoverEffect(.highlight)
+
                     Button {
                         coordinator.skipCurrentWizardStep()
                     } label: {
                         Text("Skip Step")
-                            .frame(minWidth: 120, minHeight: 46)
+                            .frame(minWidth: 112, minHeight: 46)
                     }
                     .buttonStyle(.bordered)
                     .buttonBorderShape(.capsule)
@@ -258,7 +276,7 @@ public struct DashboardView: View {
                         coordinator.cancelCalibrationWizard()
                     } label: {
                         Text("Cancel")
-                            .frame(minWidth: 110, minHeight: 46)
+                            .frame(minWidth: 102, minHeight: 46)
                     }
                     .buttonStyle(.bordered)
                     .tint(Color.red)
@@ -433,9 +451,11 @@ public struct DashboardView: View {
                 TextField("PC IP", text: $coordinator.targetHost)
                     .textFieldStyle(.roundedBorder)
                     .frame(minWidth: 145)
+                    .onSubmit { coordinator.applyUDPSettings() }
                 TextField("Port", text: $coordinator.targetPortText)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 80)
+                    .onSubmit { coordinator.applyUDPSettings() }
                 Button {
                     coordinator.toggleUDP(!coordinator.udpEnabled)
                 } label: {
@@ -603,8 +623,7 @@ public struct DashboardView: View {
                             let res = await openImmersiveSpace(id: "ImmersiveProbe")
                             if case .opened = res {
                                 // Auto-hide the main dashboard window while immersed so passthrough stays unobstructed!
-                                coordinator.mainWindowOpen = false
-                                dismissWindow(id: "main")
+                                dismissWindow()
                             } else {
                                 coordinator.immersiveProbeOpen = false
                             }
@@ -800,9 +819,11 @@ public struct DashboardView: View {
 
 // MARK: - Shared Lightweight HUD Helpers
 
-private func dashStatusPill(label: String, color: Color) -> some View {
+private func dashStatusPill(label: String, color: Color, minWidth: CGFloat? = nil) -> some View {
     Text(label)
         .font(.caption.bold().monospaced())
+        .lineLimit(1)
+        .frame(minWidth: minWidth)
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .background(color.opacity(0.22), in: Capsule())
@@ -853,6 +874,66 @@ private func dashFlagsSummary(_ flags: TrackingStatusFlags) -> String {
 
 // MARK: - Isolated 5 Hz Live Subviews (Zero Re-Evaluation of Buttons, Hover Effects, or TextFields!)
 
+private struct LiveCalibrationStatusStrip: View {
+    @ObservedObject var live: LiveTelemetryStore
+    let waitingForCamera: Bool
+    let capturing: Bool
+    let isCenter: Bool
+
+    var body: some View {
+        let cap = live.telemetry.capture
+        let hasCam = cap.isRunning && cap.captureFPS > 1.0
+        let hasFace = cap.faceDetected
+        let statusText: String
+        let statusColor: Color
+        if waitingForCamera {
+            statusText = "Warming up Persona camera — look directly at this window..."
+            statusColor = Color.cyan
+        } else if !hasCam {
+            statusText = "Persona camera stalled (0 fps) — auto-recovering or tap Retry Cam"
+            statusColor = Color.orange
+        } else if !hasFace {
+            statusText = "No face lock — look straight at this window so Persona appears"
+            statusColor = Color.orange
+        } else if capturing {
+            statusText = "Hold steady — capturing \(cap.calibrationSamplesCaptured)/\(cap.calibrationSamplesTarget) frames..."
+            statusColor = Color.green
+        } else {
+            statusText = isCenter
+                ? "Hands-free auto-capture: look dead-center at the dot (chime cues Eyes Shut)"
+                : "Keep your head facing forward — move ONLY your eyes to the glowing edge dot!"
+            statusColor = Color.secondary
+        }
+
+        return VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                dashStatusPill(
+                    label: hasCam ? String(format: "Cam %.0f fps", cap.captureFPS) : "Cam 0 fps",
+                    color: hasCam ? Color.green : Color.orange,
+                    minWidth: 88
+                )
+                dashStatusPill(
+                    label: hasFace ? "Face: LOCKED" : "Face: NONE",
+                    color: hasFace ? Color.green : Color.orange,
+                    minWidth: 96
+                )
+                if capturing {
+                    dashStatusPill(
+                        label: "\(cap.calibrationSamplesCaptured)/\(cap.calibrationSamplesTarget)",
+                        color: Color.mint,
+                        minWidth: 56
+                    )
+                }
+            }
+            Text(statusText)
+                .font(.subheadline)
+                .foregroundStyle(statusColor)
+                .multilineTextAlignment(.center)
+                .frame(minHeight: 36)
+        }
+    }
+}
+
 private struct LiveCompactStatusStrip: View {
     @ObservedObject var live: LiveTelemetryStore
 
@@ -861,11 +942,13 @@ private struct LiveCompactStatusStrip: View {
         HStack(spacing: 12) {
             dashStatusPill(
                 label: t.capture.isRunning ? String(format: "Cam %.0f", t.capture.captureFPS) : "Cam Off",
-                color: t.capture.isRunning ? Color.green : Color.secondary
+                color: !t.capture.isRunning ? Color.secondary : (t.capture.captureFPS > 1.0 ? Color.green : Color.orange),
+                minWidth: 74
             )
             dashStatusPill(
                 label: t.frame.state.rawValue,
-                color: dashStateColor(t.frame.state)
+                color: dashStateColor(t.frame.state),
+                minWidth: 86
             )
             Text("UDP: \(t.udp.packetsSent)")
                 .font(.caption.monospacedDigit())
@@ -885,17 +968,20 @@ private struct LiveHeaderStatusPills: View {
         HStack(spacing: 12) {
             dashStatusPill(
                 label: t.frame.state.rawValue,
-                color: dashStateColor(t.frame.state)
+                color: dashStateColor(t.frame.state),
+                minWidth: 96
             )
             dashStatusPill(
                 label: String(format: "Synth %.0f Hz", t.synthFPS),
-                color: t.synthFPS > 80 ? Color.green : Color.orange
+                color: t.synthFPS > 80 ? Color.green : Color.orange,
+                minWidth: 98
             )
             dashStatusPill(
                 label: t.capture.isRunning
                     ? String(format: "Cam %.1f fps", t.capture.captureFPS)
                     : "Cam Idle",
-                color: t.capture.isRunning ? Color.cyan : Color.secondary
+                color: !t.capture.isRunning ? Color.secondary : (t.capture.captureFPS > 1.0 ? Color.cyan : Color.orange),
+                minWidth: 106
             )
         }
     }
