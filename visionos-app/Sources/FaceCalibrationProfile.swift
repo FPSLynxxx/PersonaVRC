@@ -1,36 +1,96 @@
 import Foundation
 
-/// Guided hands-free dead-center calibration steps (saved to `UserDefaults`).
-/// Eliminates natural asymmetry, uneven eye height, contralateral wink closure,
-/// closed-vs-teeth smile ambiguity, and Persona tongue chroma thresholds.
+/// Directional gaze target alignment during guided hands-free calibration.
+public enum CalibrationTargetPosition: Sendable {
+    case center
+    case right
+    case left
+    case top
+    case bottom
+}
+
+/// Guided hands-free calibration steps (saved to `UserDefaults`).
+/// Covers resting neutral + anatomical bite baseline, 4-direction per-eye extreme gaze range,
+/// bilateral/unilateral blink floors, closed-vs-teeth smile separation, tongue chroma, and pucker.
 public enum CalibrationStep: Int, CaseIterable, Sendable {
     case neutral = 0
-    case eyesClosed = 1
-    case winkRight = 2
-    case winkLeft = 3
-    case closedSmile = 4
-    case teethSmile = 5
-    case jawAndBrows = 6
-    case tongueOut = 7
-    case pucker = 8
+    case lookRight = 1
+    case lookLeft = 2
+    case lookUp = 3
+    case lookDown = 4
+    case eyesClosed = 5
+    case winkRight = 6
+    case winkLeft = 7
+    case closedSmile = 8
+    case teethSmile = 9
+    case jawAndBrows = 10
+    case tongueOut = 11
+    case pucker = 12
+
+    public static let gazeOnlySteps: [CalibrationStep] = [
+        .neutral, .lookRight, .lookLeft, .lookUp, .lookDown
+    ]
+
+    public var targetPosition: CalibrationTargetPosition {
+        switch self {
+        case .lookRight: return .right
+        case .lookLeft: return .left
+        case .lookUp: return .top
+        case .lookDown: return .bottom
+        default: return .center
+        }
+    }
+
+    public var isFastGazeStep: Bool {
+        switch self {
+        case .lookRight, .lookLeft, .lookUp, .lookDown: return true
+        default: return false
+        }
+    }
 
     public var title: String {
         switch self {
-        case .neutral: return "Step 1/9 — Relaxed Neutral"
-        case .eyesClosed: return "Step 2/9 — Both Eyes Shut"
-        case .winkRight: return "Step 3/9 — Wink Right Eye"
-        case .winkLeft: return "Step 4/9 — Wink Left Eye"
-        case .closedSmile: return "Step 5/9 — Closed-Lip Smile"
-        case .teethSmile: return "Step 6/9 — Big Smile With Teeth"
-        case .jawAndBrows: return "Step 7/9 — Jaw Wide + Brows Up (Tongue IN)"
-        case .tongueOut: return "Step 8/9 — Stick Tongue Out"
-        case .pucker: return "Step 9/9 — Tight Pucker (OOO)"
+        case .neutral: return "Step 1/13 — Relaxed Neutral & Bite Baseline"
+        case .lookRight: return "Step 2/13 — Look Far RIGHT (Eyes Only)"
+        case .lookLeft: return "Step 3/13 — Look Far LEFT (Eyes Only)"
+        case .lookUp: return "Step 4/13 — Look Far UP (Eyes Only)"
+        case .lookDown: return "Step 5/13 — Look Far DOWN (Eyes Only)"
+        case .eyesClosed: return "Step 6/13 — Both Eyes Shut"
+        case .winkRight: return "Step 7/13 — Wink Right Eye"
+        case .winkLeft: return "Step 8/13 — Wink Left Eye"
+        case .closedSmile: return "Step 9/13 — Closed-Lip Smile"
+        case .teethSmile: return "Step 10/13 — Big Smile With Teeth"
+        case .jawAndBrows: return "Step 11/13 — Jaw Wide + Brows Up (Tongue IN)"
+        case .tongueOut: return "Step 12/13 — Stick Tongue Out"
+        case .pucker: return "Step 13/13 — Tight Pucker (OOO)"
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .neutral: return "Relaxed Neutral"
+        case .lookRight: return "Look Far RIGHT"
+        case .lookLeft: return "Look Far LEFT"
+        case .lookUp: return "Look Far UP"
+        case .lookDown: return "Look Far DOWN"
+        case .eyesClosed: return "Both Eyes Shut"
+        case .winkRight: return "Wink Right Eye"
+        case .winkLeft: return "Wink Left Eye"
+        case .closedSmile: return "Closed-Lip Smile"
+        case .teethSmile: return "Smile With Teeth"
+        case .jawAndBrows: return "Jaw Wide + Brows (Tongue IN)"
+        case .tongueOut: return "Stick Tongue Out"
+        case .pucker: return "Tight Pucker (OOO)"
         }
     }
 
     public var instruction: String {
         switch self {
-        case .neutral: return "Relax your face completely and look dead-center at the dot."
+        case .neutral: return "Relax your jaw, lips, and resting bite completely. Look dead-center at the dot."
+        case .lookRight: return "Keep your HEAD straight — move ONLY your eyes to the RIGHT target dot!"
+        case .lookLeft: return "Keep your HEAD straight — move ONLY your eyes to the LEFT target dot!"
+        case .lookUp: return "Keep your HEAD straight — look UP as far as comfortable at the TOP dot!"
+        case .lookDown: return "Keep your HEAD straight — look DOWN as far as comfortable at the BOTTOM dot!"
         case .eyesClosed: return "Close both eyes firmly (listen for the chime to reopen)."
         case .winkRight: return "Close ONLY your anatomical RIGHT eye; keep your left eye open at the dot."
         case .winkLeft: return "Close ONLY your anatomical LEFT eye; keep your right eye open at the dot."
@@ -95,6 +155,20 @@ public struct FaceCalibrationProfile: Codable, Sendable {
     public var pupilRelYRight: Float = 0.0
     public var pupilRelYLeft: Float = 0.0
 
+    // Per-Eye 4-Direction Extreme Gaze Calibration (signed deltas from neutral pupilRelX/Y)
+    // Sign-proof: each eye maps its own personal 100% extreme in each direction to full +/-32° / +/-28°!
+    public var gazeCalibrated: Bool = false
+    public var gazeRightDeltaXRight: Float = 0.55
+    public var gazeRightDeltaXLeft: Float = 0.55
+    public var gazeLeftDeltaXRight: Float = -0.55
+    public var gazeLeftDeltaXLeft: Float = -0.55
+    public var gazeUpDeltaYRight: Float = 0.42
+    public var gazeUpDeltaYLeft: Float = 0.42
+    public var gazeDownDeltaYRight: Float = -0.42
+    public var gazeDownDeltaYLeft: Float = -0.42
+    public var downGazeEARFactorRight: Float = 0.24
+    public var downGazeEARFactorLeft: Float = 0.24
+
     // Hard unilateral wink open-eye floors: minimum openRatio the open eye drops to during a wink.
     // Above this floor during a unilateral wink, EyeClosed stays strictly 0.00!
     public var winkOpenFloorLeft: Float = 0.58
@@ -103,7 +177,7 @@ public struct FaceCalibrationProfile: Codable, Sendable {
     // Smile -> Eye EAR narrowing factor (Duchenne cheek squint decoupling)
     public var smileEARFactor: Float = 0.26
 
-    // Resting face & mouth baseline in rigid IOD units
+    // Resting face, mouth & anatomical bite baseline in rigid IOD units
     public var noseTipY: Float = -0.48
     public var mouthWidthIOD: Float = 0.76
     public var mouthHalfRightIOD: Float = 0.38
@@ -114,14 +188,18 @@ public struct FaceCalibrationProfile: Codable, Sendable {
     public var cornerLeftRelY: Float = 0.0
     public var upperLipToNoseIOD: Float = 0.48
     public var lowerLipToNoseIOD: Float = 0.72
+    public var chinToLowerLipIOD: Float = 0.44
     public var mouthCenterOffsetX: Float = 0.0
     public var browGapRightIOD: Float = 0.30
     public var browGapLeftIOD: Float = 0.30
 
-    // Bundle B baselines: cheek contour width, lip band thickness, and tongue chroma ratio
+    // Bundle B baselines: independent L/R buccal cheek widths, lip band thicknesses, resting bite asym, tongue chroma
     public var cheekWidthIOD: Float = 1.62
+    public var cheekHalfRightIOD: Float = 0.81
+    public var cheekHalfLeftIOD: Float = 0.81
     public var upperLipBandIOD: Float = 0.10
     public var lowerLipBandIOD: Float = 0.12
+    public var restingBiteAsym: Float = 0.0 // > +0.18 => overbite tendency (thin/tucked lower lip); < -0.18 => underbite tendency
     public var openMouthPinkFloor: Float = 0.12
     public var tongueOutPinkPeak: Float = 0.45
 
@@ -137,7 +215,7 @@ public struct FaceCalibrationProfile: Codable, Sendable {
     public var browUpPeakLeft: Float = 0.12
 
     public static let defaults = FaceCalibrationProfile()
-    private static let storageKey = "PersonaVRC.FaceCalibrationProfile.v2"
+    private static let storageKey = "PersonaVRC.FaceCalibrationProfile.v3"
 
     public static func load() -> FaceCalibrationProfile {
         guard let data = UserDefaults.standard.data(forKey: storageKey),

@@ -114,57 +114,129 @@ public struct DashboardView: View {
         .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
     }
 
-    private func centeredCalibrationOverlay(step: CalibrationStep) -> some View {
-        VStack(spacing: 22) {
-            Text(step.title)
-                .font(.title2.bold())
-                .foregroundStyle(Color.mint)
-
-            Text(step.instruction)
-                .font(.headline)
-                .multilineTextAlignment(.center)
-                .frame(maxWidth: 520)
-
-            // Exact geometric center fixation target (aligned to `.cameraAnchor`!)
-            centerReticle(countdown: coordinator.wizardCountdown, capturing: coordinator.wizardCapturing)
-
-            Text(
-                coordinator.wizardCapturing
-                    ? "Hold steady — capturing 18 frames..."
-                    : "Hands-free auto-capture: look dead-center at the dot (listen for chime on Eyes Shut)"
-            )
-            .font(.subheadline)
-            .foregroundStyle(coordinator.wizardCapturing ? Color.green : Color.secondary)
-
-            HStack(spacing: 16) {
-                Button {
-                    coordinator.skipCurrentWizardStep()
-                } label: {
-                    Text("Skip Step")
-                        .frame(minWidth: 120, minHeight: 46)
-                }
-                .buttonStyle(.bordered)
-                .buttonBorderShape(.capsule)
-                .contentShape(Capsule())
-                .hoverEffect(.highlight)
-
-                Button {
-                    coordinator.cancelCalibrationWizard()
-                } label: {
-                    Text("Cancel")
-                        .frame(minWidth: 110, minHeight: 46)
-                }
-                .buttonStyle(.bordered)
-                .tint(Color.red)
-                .buttonBorderShape(.capsule)
-                .contentShape(Capsule())
-                .hoverEffect(.highlight)
-            }
-            .padding(.top, 8)
+    private func calibrationStepHeading(_ step: CalibrationStep) -> String {
+        if coordinator.wizardGazeOnlyMode,
+           let idx = CalibrationStep.gazeOnlySteps.firstIndex(of: step) {
+            return "Gaze \(idx + 1)/\(CalibrationStep.gazeOnlySteps.count) — \(step.shortTitle)"
         }
-        .padding(36)
-        .frame(maxWidth: 640)
-        .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+        return step.title
+    }
+
+    private func centeredCalibrationOverlay(step: CalibrationStep) -> some View {
+        let pos = step.targetPosition
+        return ZStack {
+            VStack(spacing: 18) {
+                Text(calibrationStepHeading(step))
+                    .font(.title2.bold())
+                    .foregroundStyle(Color.mint)
+
+                Text(step.instruction)
+                    .font(.headline)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 500)
+
+                if pos == .center {
+                    centerReticle(countdown: coordinator.wizardCountdown, capturing: coordinator.wizardCapturing)
+                } else {
+                    VStack(spacing: 6) {
+                        Text(coordinator.wizardCapturing ? "HOLD EYES ON DOT" : "LOOK AT TARGET DOT")
+                            .font(.title3.bold().monospaced())
+                            .foregroundStyle(coordinator.wizardCapturing ? Color.green : Color.cyan)
+                        if !coordinator.wizardCapturing && coordinator.wizardCountdown > 0 {
+                            Text("\(coordinator.wizardCountdown)")
+                                .font(.largeTitle.bold().monospacedDigit())
+                                .foregroundStyle(Color.cyan)
+                        }
+                    }
+                    .padding(.vertical, 8)
+                }
+
+                Text(
+                    coordinator.wizardCapturing
+                        ? "Hold steady — capturing 18 frames..."
+                        : (pos == .center
+                            ? "Hands-free auto-capture: look dead-center at the dot (chime cues Eyes Shut)"
+                            : "Keep your head facing forward — move ONLY your eyes to the glowing edge dot!")
+                )
+                .font(.subheadline)
+                .foregroundStyle(coordinator.wizardCapturing ? Color.green : Color.secondary)
+                .multilineTextAlignment(.center)
+
+                HStack(spacing: 16) {
+                    Button {
+                        coordinator.skipCurrentWizardStep()
+                    } label: {
+                        Text("Skip Step")
+                            .frame(minWidth: 120, minHeight: 46)
+                    }
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+                    .contentShape(Capsule())
+                    .hoverEffect(.highlight)
+
+                    Button {
+                        coordinator.cancelCalibrationWizard()
+                    } label: {
+                        Text("Cancel")
+                            .frame(minWidth: 110, minHeight: 46)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(Color.red)
+                    .buttonBorderShape(.capsule)
+                    .contentShape(Capsule())
+                    .hoverEffect(.highlight)
+                }
+                .padding(.top, 4)
+            }
+            .padding(32)
+            .frame(maxWidth: 580)
+            .glassBackgroundEffect(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+
+            // Directional edge target dot for extreme per-eye gaze calibration!
+            if pos != .center {
+                edgeGazeTarget(position: pos, capturing: coordinator.wizardCapturing, countdown: coordinator.wizardCountdown)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func edgeGazeTarget(position: CalibrationTargetPosition, capturing: Bool, countdown: Int) -> some View {
+        let color: Color = capturing ? .green : .cyan
+        let targetDot = ZStack {
+            Circle()
+                .stroke(color, lineWidth: 5)
+                .frame(width: 92, height: 92)
+            Circle()
+                .stroke(color.opacity(0.40), lineWidth: 2)
+                .frame(width: 52, height: 52)
+            Circle()
+                .fill(capturing ? Color.green : Color.white)
+                .frame(width: 16, height: 16)
+            if capturing {
+                Text("HOLD")
+                    .font(.caption2.bold().monospaced())
+                    .foregroundStyle(Color.green)
+                    .offset(y: 30)
+            } else if countdown > 0 {
+                Text("\(countdown)")
+                    .font(.headline.bold().monospacedDigit())
+                    .foregroundStyle(Color.cyan)
+                    .offset(y: 30)
+            }
+        }
+        .padding(24)
+
+        let alignment: Alignment
+        switch position {
+        case .right: alignment = .trailing
+        case .left: alignment = .leading
+        case .top: alignment = .top
+        case .bottom: alignment = .bottom
+        case .center: alignment = .center
+        }
+        return Color.clear.overlay(alignment: alignment) {
+            targetDot
+        }
     }
 
     private func centerReticle(countdown: Int, capturing: Bool) -> some View {
@@ -241,8 +313,140 @@ public struct DashboardView: View {
         VStack(spacing: 18) {
             ocularVisualizerCard
             personaCameraCard
+            if coordinator.showDebugPanel {
+                tongueCheekDebugCard
+            }
         }
         .frame(maxWidth: .infinity)
+    }
+
+    private var tongueCheekDebugCard: some View {
+        let dbg = coordinator.telemetry.capture.debug
+        let biteLabel: String
+        if dbg.restingBiteAsym > 0.16 {
+            biteLabel = String(format: "Overbite (%+.2f)", dbg.restingBiteAsym)
+        } else if dbg.restingBiteAsym < -0.16 {
+            biteLabel = String(format: "Underbite (%+.2f)", dbg.restingBiteAsym)
+        } else {
+            biteLabel = String(format: "Balanced (%+.2f)", dbg.restingBiteAsym)
+        }
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Tongue / Cheek / Bite / Gaze Debug", systemImage: "waveform.path.ecg")
+                    .font(.headline)
+                Spacer()
+                statusPill(
+                    label: dbg.biteCancelEnabled ? "BITE CANCEL ON" : "BITE RAW",
+                    color: dbg.biteCancelEnabled ? Color.mint : Color.orange
+                )
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                // 1. Tongue probe live telemetry
+                HStack(spacing: 8) {
+                    Text("Tongue")
+                        .font(.caption.bold().monospaced())
+                        .foregroundStyle(Color.pink)
+                        .frame(width: 56, alignment: .leading)
+                    Text(String(
+                        format: "Pink %.2f (In %.2f Out %.2f) | Flr %.2f..%.2f | Out %.2f",
+                        dbg.tonguePinkRatio, dbg.tongueInnerPink, dbg.tongueOuterPink,
+                        dbg.tongueFloor, dbg.tonguePeak, dbg.tongueOut
+                    ))
+                    .font(.caption2.monospacedDigit())
+                    .lineLimit(1)
+                }
+                HStack(spacing: 8) {
+                    Text("  RGB")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(Color.secondary)
+                        .frame(width: 56, alignment: .leading)
+                    Text(
+                        "(\(dbg.tongueMeanR),\(dbg.tongueMeanG),\(dbg.tongueMeanB)) Red "
+                        + String(format: "%+d", dbg.tongueMeanRedness)
+                        + " | Gate:\(dbg.tongueGateOpen ? "OPEN" : "SHUT") | "
+                        + String(format: "Dir(%+.2f,%+.2f)", dbg.tongueU, dbg.tongueV)
+                    )
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(dbg.tongueGateOpen ? Color.primary : Color.secondary)
+                    .lineLimit(1)
+                }
+
+                Divider().opacity(0.25)
+
+                // 2. CheekPuff independent L/R live telemetry
+                HStack(spacing: 8) {
+                    Text("Cheeks")
+                        .font(.caption.bold().monospaced())
+                        .foregroundStyle(Color.cyan)
+                        .frame(width: 56, alignment: .leading)
+                    Text(String(
+                        format: "R %.2f/%.2f (%+.1f%%)->%.2f | L %.2f/%.2f (%+.1f%%)->%.2f | Gt %.2f",
+                        dbg.cheekHalfR, dbg.cheekBaseR, dbg.cheekExpandRPct, dbg.cheekPuffR,
+                        dbg.cheekHalfL, dbg.cheekBaseL, dbg.cheekExpandLPct, dbg.cheekPuffL,
+                        dbg.cheekGate
+                    ))
+                    .font(.caption2.monospacedDigit())
+                    .lineLimit(1)
+                }
+
+                Divider().opacity(0.25)
+
+                // 3. Resting Bite / LipSuck cancellation live telemetry
+                HStack(spacing: 8) {
+                    Text("Bite")
+                        .font(.caption.bold().monospaced())
+                        .foregroundStyle(Color.mint)
+                        .frame(width: 56, alignment: .leading)
+                    Text(
+                        "\(biteLabel) | "
+                        + String(
+                            format: "Up %.2f/%.2f Lo %.2f/%.2f Gap %.2f/%.2f",
+                            dbg.upperLipBand, dbg.upperLipBase,
+                            dbg.lowerLipBand, dbg.lowerLipBase, dbg.innerGap, dbg.innerGapBase
+                        )
+                    )
+                    .font(.caption2.monospacedDigit())
+                    .lineLimit(1)
+                }
+                HStack(spacing: 8) {
+                    Text("  Lips")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(Color.secondary)
+                        .frame(width: 56, alignment: .leading)
+                    Text(String(
+                        format: "LipSuck U:%.2f L:%.2f | MouthPress:%.2f",
+                        dbg.lipSuckUpper, dbg.lipSuckLower, dbg.mouthPress
+                    ))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(Color.secondary)
+                    .lineLimit(1)
+                }
+
+                Divider().opacity(0.25)
+
+                // 4. Per-Eye Gaze calibration & raw deltas
+                HStack(spacing: 8) {
+                    Text("Gaze")
+                        .font(.caption.bold().monospaced())
+                        .foregroundStyle(Color.yellow)
+                        .frame(width: 56, alignment: .leading)
+                    Text(
+                        "\(coordinator.perEyeGazeEnabled ? "PerEye" : "Conj") Cal:\(dbg.gazeCalibrated ? "YES" : "DEF") | "
+                        + String(
+                            format: "R(%+.2f,%+.2f)[%.2f,%.2f] L(%+.2f,%+.2f)[%.2f,%.2f]",
+                            dbg.rawPupilDXRight, dbg.rawPupilDYRight, dbg.calSpanXRight, dbg.calSpanYRight,
+                            dbg.rawPupilDXLeft, dbg.rawPupilDYLeft, dbg.calSpanXLeft, dbg.calSpanYLeft
+                        )
+                    )
+                    .font(.caption2.monospacedDigit())
+                    .lineLimit(1)
+                }
+            }
+        }
+        .padding(16)
+        .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 
     private var ocularVisualizerCard: some View {
@@ -563,7 +767,7 @@ public struct DashboardView: View {
     }
 
     private var primaryActionRow: some View {
-        HStack(spacing: 14) {
+        HStack(spacing: 12) {
                 Button {
                     coordinator.toggleTracking(!coordinator.trackingEnabled)
                 } label: {
@@ -571,7 +775,7 @@ public struct DashboardView: View {
                         coordinator.trackingEnabled ? "Stop Persona" : "Start Persona",
                         systemImage: coordinator.trackingEnabled ? "video.slash.fill" : "video.fill"
                     )
-                    .frame(minWidth: 165, minHeight: 48)
+                    .frame(minWidth: 152, minHeight: 48)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(coordinator.trackingEnabled ? Color.orange : Color.green)
@@ -583,10 +787,10 @@ public struct DashboardView: View {
                     coordinator.startCalibrationWizard()
                 } label: {
                     Label(
-                        coordinator.hasCustomCalibration ? "Recalibrate (9-Step)" : "Calibrate Face (9-Step)",
+                        coordinator.hasCustomCalibration ? "Calibrate (13)" : "Calibrate Face",
                         systemImage: "slider.horizontal.3"
                     )
-                    .frame(minWidth: 205, minHeight: 48)
+                    .frame(minWidth: 162, minHeight: 48)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(Color.mint)
@@ -595,10 +799,22 @@ public struct DashboardView: View {
                 .hoverEffect(.highlight)
 
                 Button {
+                    coordinator.startGazeCalibrationWizard()
+                } label: {
+                    Label("Gaze Cal", systemImage: "eye.trianglebadge.exclamationmark")
+                        .frame(minWidth: 130, minHeight: 48)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color.cyan)
+                .buttonBorderShape(.capsule)
+                .contentShape(Capsule())
+                .hoverEffect(.highlight)
+
+                Button {
                     coordinator.calibrateNeutralFace()
                 } label: {
-                    Label("Quick Neutral", systemImage: "face.dashed")
-                        .frame(minWidth: 155, minHeight: 48)
+                    Label("Neutral", systemImage: "face.dashed")
+                        .frame(minWidth: 118, minHeight: 48)
                 }
                 .buttonStyle(.bordered)
                 .buttonBorderShape(.capsule)
@@ -608,8 +824,8 @@ public struct DashboardView: View {
                 Button {
                     coordinator.resetAllToDefaults()
                 } label: {
-                    Label("Reset Defaults", systemImage: "arrow.counterclockwise")
-                        .frame(minWidth: 160, minHeight: 48)
+                    Label("Reset", systemImage: "arrow.counterclockwise")
+                        .frame(minWidth: 108, minHeight: 48)
                 }
                 .buttonStyle(.bordered)
                 .tint(Color.orange)
@@ -641,7 +857,7 @@ public struct DashboardView: View {
                         coordinator.immersiveProbeOpen ? "Exit Immersive" : "Immersive + VOR",
                         systemImage: coordinator.immersiveProbeOpen ? "xmark.circle" : "visionpro"
                     )
-                    .frame(minWidth: 175, minHeight: 48)
+                    .frame(minWidth: 165, minHeight: 48)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(coordinator.immersiveProbeOpen ? Color.red : Color.indigo)
@@ -652,91 +868,111 @@ public struct DashboardView: View {
     }
 
     private var tuningToggleRow: some View {
-            HStack(spacing: 12) {
-                togglePill("Mirror", isOn: $coordinator.mirrorHorizontal) {
-                    coordinator.applyCaptureSettings()
-                }
-                togglePill("Preview", isOn: $coordinator.previewEnabled) {
-                    coordinator.applyCaptureSettings()
-                }
-                togglePill("Demo", isOn: $coordinator.syntheticDemoMode) {
-                    coordinator.toggleSyntheticDemo(coordinator.syntheticDemoMode)
-                }
-                togglePill("ANE", isOn: $coordinator.runANEBenchmark) {
-                    coordinator.applyCaptureSettings()
-                }
-                togglePill("Idle Gate", isOn: $coordinator.idleGateEnabled) {
-                    coordinator.applyCaptureSettings()
-                }
-                togglePill("BlinkLatch", isOn: $coordinator.blinkLatchEnabled) {
-                    coordinator.applySynthSettings()
-                }
-                togglePill("VOR", isOn: $coordinator.vorLockEnabled) {
-                    coordinator.applySynthSettings()
-                }
-                togglePill("Mic", isOn: $coordinator.micPlosiveEnabled) {
-                    coordinator.toggleMicPlosive(coordinator.micPlosiveEnabled)
-                }
-                Button {
-                    coordinator.symmetryAssist = coordinator.symmetryAssist.next()
-                    coordinator.applyCaptureSettings()
-                } label: {
-                    Text(coordinator.symmetryAssist.label)
-                        .font(.caption.bold())
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
-                }
-                .buttonStyle(.bordered)
-                .tint(Color.purple)
-                .buttonBorderShape(.capsule)
-                .contentShape(Capsule())
-                .hoverEffect(.highlight)
+        VStack(spacing: 10) {
+            tuningRowPrimary
+            tuningRowSystem
+        }
+    }
 
-                Button {
-                    if coordinator.eyeGain < 1.15 {
-                        coordinator.eyeGain = 1.35
-                    } else if coordinator.eyeGain < 1.55 {
-                        coordinator.eyeGain = 1.75
-                    } else {
-                        coordinator.eyeGain = 1.00
-                    }
-                    coordinator.applyCaptureSettings()
-                } label: {
-                    Text(String(format: "Eye %.2fx", coordinator.eyeGain))
-                        .font(.caption.bold().monospacedDigit())
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
-                }
-                .buttonStyle(.bordered)
-                .tint(Color.mint)
-                .buttonBorderShape(.capsule)
-                .contentShape(Capsule())
-                .hoverEffect(.highlight)
-
-                Button {
-                    if coordinator.mouthGain < 1.1 {
-                        coordinator.mouthGain = 1.25
-                    } else if coordinator.mouthGain < 1.45 {
-                        coordinator.mouthGain = 1.60
-                    } else {
-                        coordinator.mouthGain = 1.00
-                    }
-                    coordinator.applyCaptureSettings()
-                } label: {
-                    Text(String(format: "Mouth %.2fx", coordinator.mouthGain))
-                        .font(.caption.bold().monospacedDigit())
-                        .fixedSize(horizontal: true, vertical: false)
-                        .padding(.horizontal, 12)
-                        .frame(minHeight: 44)
-                }
-                .buttonStyle(.bordered)
-                .tint(Color.cyan)
-                .buttonBorderShape(.capsule)
-                .contentShape(Capsule())
-                .hoverEffect(.highlight)
+    private var tuningRowPrimary: some View {
+        HStack(spacing: 12) {
+            togglePill("Per-Eye", isOn: $coordinator.perEyeGazeEnabled) {
+                coordinator.applySynthSettings()
             }
+            togglePill("Bite Cancel", isOn: $coordinator.biteCancelEnabled) {
+                coordinator.applyCaptureSettings()
+            }
+            togglePill("Debug", isOn: $coordinator.showDebugPanel) {}
+
+            Button {
+                coordinator.symmetryAssist = coordinator.symmetryAssist.next()
+                coordinator.applyCaptureSettings()
+            } label: {
+                Text(coordinator.symmetryAssist.label)
+                    .font(.caption.bold())
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+            }
+            .buttonStyle(.bordered)
+            .tint(Color.purple)
+            .buttonBorderShape(.capsule)
+            .contentShape(Capsule())
+            .hoverEffect(.highlight)
+
+            Button {
+                if coordinator.eyeGain < 1.12 {
+                    coordinator.eyeGain = 1.25
+                } else if coordinator.eyeGain < 1.45 {
+                    coordinator.eyeGain = 1.60
+                } else {
+                    coordinator.eyeGain = 1.00
+                }
+                coordinator.applyCaptureSettings()
+            } label: {
+                Text(String(format: "Eye %.2fx", coordinator.eyeGain))
+                    .font(.caption.bold().monospacedDigit())
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+            }
+            .buttonStyle(.bordered)
+            .tint(Color.mint)
+            .buttonBorderShape(.capsule)
+            .contentShape(Capsule())
+            .hoverEffect(.highlight)
+
+            Button {
+                if coordinator.mouthGain < 1.1 {
+                    coordinator.mouthGain = 1.25
+                } else if coordinator.mouthGain < 1.45 {
+                    coordinator.mouthGain = 1.60
+                } else {
+                    coordinator.mouthGain = 1.00
+                }
+                coordinator.applyCaptureSettings()
+            } label: {
+                Text(String(format: "Mouth %.2fx", coordinator.mouthGain))
+                    .font(.caption.bold().monospacedDigit())
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+            }
+            .buttonStyle(.bordered)
+            .tint(Color.cyan)
+            .buttonBorderShape(.capsule)
+            .contentShape(Capsule())
+            .hoverEffect(.highlight)
+        }
+    }
+
+    private var tuningRowSystem: some View {
+        HStack(spacing: 12) {
+            togglePill("Mirror", isOn: $coordinator.mirrorHorizontal) {
+                coordinator.applyCaptureSettings()
+            }
+            togglePill("Preview", isOn: $coordinator.previewEnabled) {
+                coordinator.applyCaptureSettings()
+            }
+            togglePill("Demo", isOn: $coordinator.syntheticDemoMode) {
+                coordinator.toggleSyntheticDemo(coordinator.syntheticDemoMode)
+            }
+            togglePill("ANE", isOn: $coordinator.runANEBenchmark) {
+                coordinator.applyCaptureSettings()
+            }
+            togglePill("Idle Gate", isOn: $coordinator.idleGateEnabled) {
+                coordinator.applyCaptureSettings()
+            }
+            togglePill("BlinkLatch", isOn: $coordinator.blinkLatchEnabled) {
+                coordinator.applySynthSettings()
+            }
+            togglePill("VOR", isOn: $coordinator.vorLockEnabled) {
+                coordinator.applySynthSettings()
+            }
+            togglePill("Mic", isOn: $coordinator.micPlosiveEnabled) {
+                coordinator.toggleMicPlosive(coordinator.micPlosiveEnabled)
+            }
+        }
     }
 
     // MARK: - Small Reusable Subviews

@@ -176,6 +176,7 @@ public final class OculomotorSynthesizer {
     public var vorEnabled: Bool = true
     public var blinkLatchEnabled: Bool = true
     public var micPlosiveEnabled: Bool = true
+    public var perEyeGazeEnabled: Bool = true
     public var maxGazeDegrees: Float = 32.0
 
     // 3-frame camera history for 1-frame BlinkLatch rollback
@@ -365,13 +366,31 @@ public final class OculomotorSynthesizer {
             )
         }
 
-        // Apply Binocular Conjugate Vergence Constraint on synthesized 90 Hz gaze
-        let (finalYR, finalPR, finalYL, finalPL, convDeg) = Self.solveBinocularConjugateVergence(
-            yawRight: currentGazeRight.x,
-            pitchRight: currentGazeRight.y,
-            yawLeft: currentGazeLeft.x,
-            pitchLeft: currentGazeLeft.y
-        )
+        // Apply either Per-Eye Independent Gaze OR Binocular Conjugate Vergence Constraint
+        let finalYR: Float
+        let finalPR: Float
+        let finalYL: Float
+        let finalPL: Float
+        let convDeg: Float
+        if perEyeGazeEnabled {
+            finalYR = max(-maxGazeDegrees, min(maxGazeDegrees, currentGazeRight.x))
+            finalPR = max(-maxGazeDegrees, min(maxGazeDegrees, currentGazeRight.y))
+            finalYL = max(-maxGazeDegrees, min(maxGazeDegrees, currentGazeLeft.x))
+            finalPL = max(-maxGazeDegrees, min(maxGazeDegrees, currentGazeLeft.y))
+            convDeg = finalYL - finalYR
+        } else {
+            let solved = Self.solveBinocularConjugateVergence(
+                yawRight: currentGazeRight.x,
+                pitchRight: currentGazeRight.y,
+                yawLeft: currentGazeLeft.x,
+                pitchLeft: currentGazeLeft.y
+            )
+            finalYR = solved.yawRight
+            finalPR = solved.pitchRight
+            finalYL = solved.yawLeft
+            finalPL = solved.pitchLeft
+            convDeg = solved.convergence
+        }
 
         // --- Stage 4: Cross-Talk Cancellation, Asymmetric 1€ Filter & Mic Plosive Assist ---
         var ue = Array(repeating: Float(0), count: UEKey.payloadCount)
@@ -466,14 +485,19 @@ public final class OculomotorSynthesizer {
             if !isGazeFrozenForBlink {
                 // Roll active gaze back to camera snapshot t - 1 to erase pre-blink downward eye roll!
                 let prevSnap = history.snapshot(back: 1)
-                let (yr, pr, yl, pl, _) = Self.solveBinocularConjugateVergence(
-                    yawRight: prevSnap.yawRightDeg,
-                    pitchRight: prevSnap.pitchRightDeg,
-                    yawLeft: prevSnap.yawLeftDeg,
-                    pitchLeft: prevSnap.pitchLeftDeg
-                )
-                frozenGazeRight = SIMD2<Float>(yr, pr)
-                frozenGazeLeft = SIMD2<Float>(yl, pl)
+                if perEyeGazeEnabled {
+                    frozenGazeRight = SIMD2<Float>(prevSnap.yawRightDeg, prevSnap.pitchRightDeg)
+                    frozenGazeLeft = SIMD2<Float>(prevSnap.yawLeftDeg, prevSnap.pitchLeftDeg)
+                } else {
+                    let (yr, pr, yl, pl, _) = Self.solveBinocularConjugateVergence(
+                        yawRight: prevSnap.yawRightDeg,
+                        pitchRight: prevSnap.pitchRightDeg,
+                        yawLeft: prevSnap.yawLeftDeg,
+                        pitchLeft: prevSnap.pitchLeftDeg
+                    )
+                    frozenGazeRight = SIMD2<Float>(yr, pr)
+                    frozenGazeLeft = SIMD2<Float>(yl, pl)
+                }
                 isGazeFrozenForBlink = true
                 blinkFreezeStartTime = now
             }
@@ -523,15 +547,22 @@ public final class OculomotorSynthesizer {
             }
         }
 
-        // 2. Solve conjugate target gaze from fresh 30 Hz observation
-        let (targetYR, targetPR, targetYL, targetPL, _) = Self.solveBinocularConjugateVergence(
-            yawRight: obs.yawRightDeg,
-            pitchRight: obs.pitchRightDeg,
-            yawLeft: obs.yawLeftDeg,
-            pitchLeft: obs.pitchLeftDeg
-        )
-        let targetR = SIMD2<Float>(targetYR, targetPR)
-        let targetL = SIMD2<Float>(targetYL, targetPL)
+        // 2. Solve target gaze from fresh 30 Hz observation (per-eye independent OR conjugate vergence)
+        let targetR: SIMD2<Float>
+        let targetL: SIMD2<Float>
+        if perEyeGazeEnabled {
+            targetR = SIMD2<Float>(obs.yawRightDeg, obs.pitchRightDeg)
+            targetL = SIMD2<Float>(obs.yawLeftDeg, obs.pitchLeftDeg)
+        } else {
+            let (targetYR, targetPR, targetYL, targetPL, _) = Self.solveBinocularConjugateVergence(
+                yawRight: obs.yawRightDeg,
+                pitchRight: obs.pitchRightDeg,
+                yawLeft: obs.yawLeftDeg,
+                pitchLeft: obs.pitchLeftDeg
+            )
+            targetR = SIMD2<Float>(targetYR, targetPR)
+            targetL = SIMD2<Float>(targetYL, targetPL)
+        }
 
         let stepDegR = simd_length(targetR - anchorRight)
         let stepDegL = simd_length(targetL - anchorLeft)

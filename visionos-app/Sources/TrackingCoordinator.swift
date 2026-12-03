@@ -51,6 +51,7 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
         var vorEnabled: Bool = true
         var blinkLatchEnabled: Bool = true
         var micPlosiveEnabled: Bool = false
+        var perEyeGazeEnabled: Bool = true
         var immersiveOpen: Bool = false
     }
     private let synthConfigLock = OSAllocatedUnfairLock(initialState: SynthConfig())
@@ -96,11 +97,12 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
         synthConfigLock.withLock { $0.syntheticDemo = enabled }
     }
 
-    public func setSynthFlags(vor: Bool, blinkLatch: Bool, micPlosive: Bool) {
+    public func setSynthFlags(vor: Bool, blinkLatch: Bool, micPlosive: Bool, perEyeGaze: Bool) {
         synthConfigLock.withLock {
             $0.vorEnabled = vor
             $0.blinkLatchEnabled = blinkLatch
             $0.micPlosiveEnabled = micPlosive
+            $0.perEyeGazeEnabled = perEyeGaze
         }
     }
 
@@ -160,6 +162,7 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
         synthesizer.vorEnabled = cfg.vorEnabled
         synthesizer.blinkLatchEnabled = cfg.blinkLatchEnabled
         synthesizer.micPlosiveEnabled = cfg.micPlosiveEnabled
+        synthesizer.perEyeGazeEnabled = cfg.perEyeGazeEnabled
 
         var headYaw: Float? = nil
         var headPitch: Float? = nil
@@ -321,11 +324,15 @@ public final class TrackingCoordinator: ObservableObject {
     @Published public var idleGateEnabled: Bool = true
     @Published public var vorLockEnabled: Bool = true
     @Published public var blinkLatchEnabled: Bool = true
+    @Published public var perEyeGazeEnabled: Bool = true
+    @Published public var biteCancelEnabled: Bool = true
+    @Published public var showDebugPanel: Bool = true
     @Published public var micPlosiveEnabled: Bool = false
     @Published public var mouthGain: Float = 1.25
-    @Published public var eyeGain: Float = 1.35
+    @Published public var eyeGain: Float = 1.25
     @Published public var symmetryAssist: SymmetryAssistLevel = .balanced
     @Published public var activeWizardStep: CalibrationStep? = nil
+    @Published public var wizardGazeOnlyMode: Bool = false
     @Published public var wizardCountdown: Int = 0
     @Published public var wizardCapturing: Bool = false
     @Published public var quickNeutralCountdown: Int = 0
@@ -356,11 +363,23 @@ public final class TrackingCoordinator: ObservableObject {
                 self.wizardCapturing = false
                 self.hasCustomCalibration = true
                 AudioServicesPlaySystemSound(1114) // Crisp completion chime (eyes-closed friendly!)
-                if let nextStep = completed.next {
+                let nextStep: CalibrationStep?
+                if self.wizardGazeOnlyMode {
+                    let steps = CalibrationStep.gazeOnlySteps
+                    if let idx = steps.firstIndex(of: completed), idx + 1 < steps.count {
+                        nextStep = steps[idx + 1]
+                    } else {
+                        nextStep = nil
+                    }
+                } else {
+                    nextStep = completed.next
+                }
+                if let nextStep {
                     self.activeWizardStep = nextStep
                     self.scheduleAutoCountdown(for: nextStep)
                 } else {
                     self.activeWizardStep = nil
+                    self.wizardGazeOnlyMode = false
                     self.wizardCountdown = 0
                 }
             }
@@ -410,6 +429,7 @@ public final class TrackingCoordinator: ObservableObject {
         runtime.captureEngine.setRunANEBenchmark(runANEBenchmark)
         runtime.captureEngine.setEnablePreviewImage(previewEnabled)
         runtime.captureEngine.setEnableIdleGate(idleGateEnabled)
+        runtime.captureEngine.setBiteCancelEnabled(biteCancelEnabled)
         runtime.captureEngine.setMouthGain(mouthGain)
         runtime.captureEngine.setEyeGain(eyeGain)
         runtime.captureEngine.setSymmetryAssist(symmetryAssist)
@@ -444,6 +464,19 @@ public final class TrackingCoordinator: ObservableObject {
         if !trackingEnabled {
             toggleTracking(true)
         }
+        wizardGazeOnlyMode = false
+        wizardCapturing = false
+        activeWizardStep = .neutral
+        scheduleAutoCountdown(for: .neutral)
+    }
+
+    public func startGazeCalibrationWizard() {
+        quickNeutralTask?.cancel()
+        quickNeutralCountdown = 0
+        if !trackingEnabled {
+            toggleTracking(true)
+        }
+        wizardGazeOnlyMode = true
         wizardCapturing = false
         activeWizardStep = .neutral
         scheduleAutoCountdown(for: .neutral)
@@ -451,14 +484,15 @@ public final class TrackingCoordinator: ObservableObject {
 
     private func scheduleAutoCountdown(for step: CalibrationStep) {
         wizardTimerTask?.cancel()
-        wizardCountdown = 3
+        let ticks: [Int] = step.isFastGazeStep ? [2, 1] : [3, 2, 1]
+        wizardCountdown = ticks.first ?? 3
         wizardTimerTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            for tick in [3, 2, 1] {
+            for tick in ticks {
                 guard !Task.isCancelled, self.activeWizardStep == step else { return }
                 self.wizardCountdown = tick
                 AudioServicesPlaySystemSound(1104) // Soft countdown tick
-                try? await Task.sleep(for: .milliseconds(950))
+                try? await Task.sleep(for: .milliseconds(900))
             }
             guard !Task.isCancelled, self.activeWizardStep == step else { return }
             self.wizardCountdown = 0
@@ -473,11 +507,23 @@ public final class TrackingCoordinator: ObservableObject {
         runtime.captureEngine.cancelCalibrationStep()
         wizardCapturing = false
         wizardCountdown = 0
-        if let next = activeWizardStep?.next {
+        let nextStep: CalibrationStep?
+        if wizardGazeOnlyMode, let cur = activeWizardStep {
+            let steps = CalibrationStep.gazeOnlySteps
+            if let idx = steps.firstIndex(of: cur), idx + 1 < steps.count {
+                nextStep = steps[idx + 1]
+            } else {
+                nextStep = nil
+            }
+        } else {
+            nextStep = activeWizardStep?.next
+        }
+        if let next = nextStep {
             activeWizardStep = next
             scheduleAutoCountdown(for: next)
         } else {
             activeWizardStep = nil
+            wizardGazeOnlyMode = false
         }
     }
 
@@ -488,6 +534,7 @@ public final class TrackingCoordinator: ObservableObject {
         wizardCapturing = false
         wizardCountdown = 0
         quickNeutralCountdown = 0
+        wizardGazeOnlyMode = false
         activeWizardStep = nil
     }
 
@@ -501,8 +548,11 @@ public final class TrackingCoordinator: ObservableObject {
         idleGateEnabled = true
         vorLockEnabled = true
         blinkLatchEnabled = true
+        perEyeGazeEnabled = true
+        biteCancelEnabled = true
+        showDebugPanel = true
         mouthGain = 1.25
-        eyeGain = 1.35
+        eyeGain = 1.25
         symmetryAssist = .balanced
         if micPlosiveEnabled {
             toggleMicPlosive(false)
@@ -515,7 +565,8 @@ public final class TrackingCoordinator: ObservableObject {
         runtime.setSynthFlags(
             vor: vorLockEnabled,
             blinkLatch: blinkLatchEnabled,
-            micPlosive: micPlosiveEnabled
+            micPlosive: micPlosiveEnabled,
+            perEyeGaze: perEyeGazeEnabled
         )
     }
 

@@ -113,4 +113,25 @@ final class PersonaVRCTests: XCTestCase {
         let releaseStep = 1.0 - afterRelease
         XCTAssertGreaterThan(attackStep, releaseStep, "Rising attack must be faster than return-to-rest release")
     }
+
+    func testPerEyeIndependentGazePreservesAsymmetricEyes() {
+        let synth = OculomotorSynthesizer()
+        synth.perEyeGazeEnabled = true
+
+        var obs = Observation30Hz.empty
+        obs.captureTimestamp = 1.0
+        obs.yawRightDeg = -14.0
+        obs.pitchRightDeg = 8.0
+        obs.yawLeftDeg = 12.0
+        obs.pitchLeftDeg = -6.0
+        obs.flags = [.faceValid, .eyesValid]
+
+        var out = SynthesizedFrame90Hz.empty
+        for i in 0..<15 {
+            out = synth.step(observation: obs, isFreshObservation: i == 0, now: 1.0 + Double(i) * (1.0 / 90.0))
+        }
+        // In per-eye mode, right & left pitches remain genuinely distinct (not averaged!)
+        XCTAssertGreaterThan(out.pitchRightDeg, 2.0)
+        XCTAssertLessThan(out.pitchLeftDeg, -1.0)
+    }
 }
