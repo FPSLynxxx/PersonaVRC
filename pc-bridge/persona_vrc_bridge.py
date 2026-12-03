@@ -209,6 +209,11 @@ def run_bridge(args: argparse.Namespace) -> int:
     vrcft_target = (args.vrc_host, args.vrcft_port) if args.vrcft_port > 0 else None
 
     loss_guard = PacketLossGuard()
+    recorder = None
+    if getattr(args, "record", ""):
+        from persona_recorder import PVRCRecorder
+        recorder = PVRCRecorder(args.record)
+        print(f"Recording live stream to {args.record}")
     last_seq: Optional[int] = None
     drops = 0
     rx_count_win = 0
@@ -259,6 +264,8 @@ def run_bridge(args: argparse.Namespace) -> int:
                     ema_jitter_ms = ema_jitter_ms * 0.9 + err_ms * 0.1
                 last_rx_ts = now
                 rx_count_win += 1
+                if recorder is not None:
+                    recorder.write(data, mono_now=now)
                 payload_to_send = loss_guard.on_packet(payload, now)
             except socket.timeout:
                 # Apply 50 ms hold / 150 ms smooth mouth decay during brief Wi-Fi drops
@@ -287,6 +294,9 @@ def run_bridge(args: argparse.Namespace) -> int:
         print("\nBridge stopped.")
         return 0
     finally:
+        if recorder is not None:
+            recorder.close()
+            print(f"Saved {recorder.frame_count} recorded frames to {recorder.path}")
         rx_sock.close()
         osc_sock.close()
 
@@ -309,6 +319,7 @@ def main() -> int:
         default="auto",
         help="OSC routing mode (default: auto)",
     )
+    parser.add_argument("--record", default="", help="Optional .pvrc file path to record live packets while bridging")
     parser.add_argument("--no-monitor", dest="monitor", action="store_false", help="Disable live status line")
     parser.set_defaults(monitor=True)
     return run_bridge(parser.parse_args())

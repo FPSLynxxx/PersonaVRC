@@ -18,6 +18,10 @@ __pycache__/
 .venv/
 .pytest_cache/
 
+# .NET (VRCFT module)
+vrcft-module/bin/
+vrcft-module/obj/
+
 # OS
 .DS_Store
 Thumbs.db

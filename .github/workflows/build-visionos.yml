@@ -50,17 +50,24 @@ jobs:
             xcodebuild -downloadPlatform visionOS
           fi
 
+      - name: Set up Python 3.12 for CoreMLTools
+        if: ${{ inputs.include_ane_model != false }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
       - name: Export Stateful Core ML ANE PoC Model (MLState FP16)
         if: ${{ inputs.include_ane_model != false }}
         run: |
-          python3 -m venv .venv-ml
+          python -m venv .venv-ml
           source .venv-ml/bin/activate
           pip install --upgrade pip
-          pip install --quiet numpy torch coremltools
+          pip install --quiet "numpy<2" "torch==2.6.0" "coremltools>=8.2"
+          mkdir -p visionos-app/Resources/Models
           python ml/export_stateful_poc_model.py \
-            --output visionos-app/Resources/PersonaFaceTracker.mlpackage
+            --output visionos-app/Resources/Models/PersonaFaceTracker.mlpackage
           xcrun coremlcompiler compile \
-            visionos-app/Resources/PersonaFaceTracker.mlpackage \
+            visionos-app/Resources/Models/PersonaFaceTracker.mlpackage \
             /tmp/coreml-verify
           ls -la /tmp/coreml-verify/PersonaFaceTracker.mlmodelc
 

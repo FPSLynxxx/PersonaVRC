@@ -1,0 +1,12 @@
+{
+  "ModuleId": "7d8c9a12-4b5e-4e61-a8f3-2c91b7e09095",
+  "LastUpdated": "2026-12-03T00:00:00Z",
+  "Version": "0.1.0",
+  "IsLocal": true,
+  "AuthorName": "PersonaVRC",
+  "ModuleName": "PersonaVRC (Vision Pro 90 Hz)",
+  "ModuleDescription": "Receives 90 Hz 108-byte WMM AC_VO Unified Expressions UDP packets directly from Apple Vision Pro (PersonaVRC) and maps all 102 eye + v2 face channels 1-to-1 into VRCFaceTracking.",
+  "UsageInstructions": "Point PersonaVRC on Apple Vision Pro to your PC IP on UDP port 9095 (or configure ListenPort in PersonaVRCConfig.json) and tap Stream 90 Hz.",
+  "DllFileName": "PersonaVRC.VRCFT.dll",
+  "FileHash": null
+}

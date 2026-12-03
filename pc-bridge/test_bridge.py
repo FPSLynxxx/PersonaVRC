@@ -76,6 +76,35 @@ class TestPersonaVRCBridge(unittest.TestCase):
         self.assertIsNotNone(end)
         self.assertEqual(end[36], 0)
 
+    def test_pvrc_record_read_and_sequence_rewrite(self):
+        import os
+        import tempfile
+        from persona_recorder import (
+            PVRCRecorder,
+            generate_synthetic_frames,
+            read_pvrc,
+            rewrite_sequence,
+        )
+
+        frames = generate_synthetic_frames(duration_sec=0.5, fps=90.0)
+        self.assertEqual(len(frames), 45)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "sample.pvrc")
+            with PVRCRecorder(path) as rec:
+                for f in frames:
+                    rec.write_at(f.rel_time, f.packet_108)
+            _unix, loaded = read_pvrc(path)
+            self.assertEqual(len(loaded), 45)
+            self.assertAlmostEqual(loaded[-1].rel_time, frames[-1].rel_time, places=5)
+            self.assertEqual(loaded[10].packet_108, frames[10].packet_108)
+
+            rewritten = rewrite_sequence(loaded[0].packet_108, 9999)
+            seq, flags, payload = unpack_108_packet(rewritten)
+            self.assertEqual(seq, 9999)
+            self.assertEqual(flags, 0x0003)
+            self.assertEqual(payload, loaded[0].packet_108[6:108])
+
 
 if __name__ == "__main__":
     unittest.main()

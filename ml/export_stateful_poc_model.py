@@ -81,7 +81,8 @@ class StatefulPersonaTracker(nn.Module):
         z_cur = self.backbone(face_crop)  # [1, 128, 1, 1]
         gate = torch.sigmoid(self.gate_conv(torch.cat([z_cur, self.temporal_state], dim=1)))
         z_temporal = gate * z_cur + (1.0 - gate) * self.temporal_state
-        self.temporal_state.copy_(z_temporal)  # Lowered to Core ML coreml_update_state
+        # CoreMLTools stateful TorchIR pass requires slice assignment on the state buffer
+        self.temporal_state[:, :, :, :] = z_temporal
         z_delta = self.delta_fuse(torch.cat([z_temporal, z_temporal - z_neutral], dim=1))
         preds = self.out_head(F.silu(z_delta))
         return preds, z_cur

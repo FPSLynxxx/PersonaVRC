@@ -21,7 +21,7 @@ targets:
     sources:
       - path: Sources
       - path: Resources/Assets.xcassets
-      - path: Resources/PersonaFaceTracker.mlpackage
+      - path: Resources/Models
         optional: true
         buildPhase: sources
     info:
