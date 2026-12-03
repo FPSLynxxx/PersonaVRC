@@ -238,19 +238,9 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
                     self.session.addInput(input)
                 }
 
-                // Prefer zero-copy NV12 full-range IOSurface when supported; fall back cleanly to 420v or 32BGRA
-                let available = self.videoOutput.availableVideoPixelFormatTypes
-                let chosenFormat: OSType
-                if available.contains(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
-                    chosenFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-                } else if available.contains(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
-                    chosenFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-                } else {
-                    chosenFormat = kCVPixelFormatType_32BGRA
-                }
-
+                // Proven visionOS Persona virtual camera format (matches alvr-visionos CameraView.swift)
                 self.videoOutput.videoSettings = [
-                    kCVPixelBufferPixelFormatTypeKey as String: Int(chosenFormat)
+                    kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
                 ]
                 self.videoOutput.alwaysDiscardsLateVideoFrames = true
                 self.videoOutput.setSampleBufferDelegate(self, queue: self.perceptionQueue)
