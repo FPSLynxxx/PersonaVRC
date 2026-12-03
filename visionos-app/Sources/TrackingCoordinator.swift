@@ -273,9 +273,9 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
             }
         }
 
-        // Emit throttled UI snapshot at ~5 Hz (every 18th 90 Hz tick) into isolated LiveTelemetryStore
-        // so SwiftUI hover effects, buttons & TextFields have ZERO AttributeGraph churn!
-        if synthTickCount % 18 == 0 {
+        // Emit throttled UI snapshot at ~2.5 Hz (every 36th 90 Hz tick = 400 ms) into isolated LiveTelemetryStore
+        // Eliminates visionOS SwiftUICore/AttributeGraph 63% CPU fence hangs while 90 Hz synth & UDP stay full speed!
+        if synthTickCount % 36 == 0 {
             let headInfo = headPoseLock.withLock { $0 }
             let snap = UITelemetrySnapshot(
                 capture: captureEngine.currentDiagnostics(),
@@ -523,12 +523,19 @@ private struct PersistedUISettings: Codable {
     }
 }
 
-/// Isolated 5 Hz live telemetry store so frequent HUD metric updates NEVER force SwiftUI
-/// to re-evaluate the 25+ spatial hover buttons, ScrollView, or TextFields in `DashboardView`!
+/// Dedicated store for the optional camera thumbnail so 2 Hz image updates NEVER
+/// invalidate text/ocular/expression HUD cards!
+@MainActor
+public final class PreviewImageStore: ObservableObject {
+    @Published public var previewImage: CGImage? = nil
+    public init() {}
+}
+
+/// Isolated 2.5 Hz live telemetry store so HUD metric updates NEVER force SwiftUI
+/// to re-evaluate buttons, hover effects, or TextFields in `DashboardView`!
 @MainActor
 public final class LiveTelemetryStore: ObservableObject {
     @Published public var telemetry = UITelemetrySnapshot()
-    @Published public var previewImage: CGImage? = nil
     public init() {}
 }
 
@@ -568,8 +575,11 @@ public final class TrackingCoordinator: ObservableObject {
     @Published public var hasCustomCalibration: Bool = false
     @Published public var hasGazeCalibration: Bool = false
     @Published public var immersiveProbeOpen: Bool = false
+    @Published public var hudLiveEnabled: Bool = true
+    public var mainWindowOpen: Bool = false
 
     public let live = LiveTelemetryStore()
+    public let previewStore = PreviewImageStore()
     public var telemetry: UITelemetrySnapshot { live.telemetry }
 
     private let runtime = TrackingPipelineRuntime()
@@ -606,7 +616,8 @@ public final class TrackingCoordinator: ObservableObject {
 
         runtime.captureEngine.onPreviewImage = { [weak self] cgImage in
             Task { @MainActor [weak self] in
-                self?.live.previewImage = cgImage
+                guard let self, self.hudLiveEnabled else { return }
+                self.previewStore.previewImage = cgImage
             }
         }
         runtime.captureEngine.onCalibrationStepCompleted = { [weak self] completed in
@@ -653,7 +664,8 @@ public final class TrackingCoordinator: ObservableObject {
         }
         runtime.onTelemetrySnapshot = { [weak self] snap in
             Task { @MainActor [weak self] in
-                self?.live.telemetry = snap
+                guard let self, self.hudLiveEnabled else { return }
+                self.live.telemetry = snap
             }
         }
         runtime.start90HzLoop()
@@ -712,7 +724,7 @@ public final class TrackingCoordinator: ObservableObject {
             runtime.captureEngine.start()
         } else {
             runtime.captureEngine.stop()
-            live.previewImage = nil
+            previewStore.previewImage = nil
         }
     }
 
@@ -743,7 +755,7 @@ public final class TrackingCoordinator: ObservableObject {
         runtime.captureEngine.setEyeGain(eyeGain)
         runtime.captureEngine.setSymmetryAssist(symmetryAssist)
         if !previewEnabled {
-            live.previewImage = nil
+            previewStore.previewImage = nil
         }
         saveSettings()
     }

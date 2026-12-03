@@ -530,7 +530,13 @@ public final class OculomotorSynthesizer {
         wantClosedR = blinkTriggerR || keepClosedR
         wantClosedL = blinkTriggerL || keepClosedL
 
+        // Never promote an asymmetric wink into a bilateral BlinkLatch!
+        // Both eyes must be closing together (|R - L| < 0.28 and both > 0.42) to freeze gaze & sync lids.
+        let eyeAsym = abs(obs.rawEyeClosedRight - obs.rawEyeClosedLeft)
         let bilateralBlink = blinkTriggerR && blinkTriggerL
+            && eyeAsym < 0.28
+            && obs.rawEyeClosedRight > 0.42
+            && obs.rawEyeClosedLeft > 0.42
         let anyBlinkTrigger = blinkTriggerR || blinkTriggerL
         let maxBlinkProb = max(obs.blinkProbRight, obs.blinkProbLeft)
 

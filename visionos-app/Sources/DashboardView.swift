@@ -27,6 +27,12 @@ public struct DashboardView: View {
         // Keep exactly ONE active `.cameraAnchor`: active here in Shared Space, handed off to
         // `ImmersiveProbeView`'s head-tracked anchor whenever ImmersiveProbe is open.
         .cameraAnchor(isActive: !coordinator.immersiveProbeOpen && coordinator.trackingEnabled)
+        .onAppear {
+            coordinator.mainWindowOpen = true
+        }
+        .onDisappear {
+            coordinator.mainWindowOpen = false
+        }
     }
 
     private var compactPillBar: some View {
@@ -381,16 +387,20 @@ public struct DashboardView: View {
     private var leftColumn: some View {
         VStack(spacing: 18) {
             LiveOcularCard(live: coordinator.live)
+                .frame(height: 295)
             LiveCameraCard(
                 live: coordinator.live,
+                previewStore: coordinator.previewStore,
                 syntheticDemoMode: coordinator.syntheticDemoMode,
                 onQuickNeutral: { coordinator.calibrateNeutralFace() }
             )
+            .frame(height: 222)
             if coordinator.showDebugPanel {
                 LiveDebugCard(
                     live: coordinator.live,
                     perEyeGazeEnabled: coordinator.perEyeGazeEnabled
                 )
+                .frame(height: 220)
             }
         }
         .frame(maxWidth: .infinity)
@@ -401,7 +411,9 @@ public struct DashboardView: View {
     private var rightColumn: some View {
         VStack(spacing: 18) {
             LiveANECard(live: coordinator.live)
+                .frame(height: 158)
             LiveExpressionsCard(live: coordinator.live)
+                .frame(height: 245)
             udpTransportCard
         }
         .frame(maxWidth: .infinity)
@@ -591,6 +603,7 @@ public struct DashboardView: View {
                             let res = await openImmersiveSpace(id: "ImmersiveProbe")
                             if case .opened = res {
                                 // Auto-hide the main dashboard window while immersed so passthrough stays unobstructed!
+                                coordinator.mainWindowOpen = false
                                 dismissWindow(id: "main")
                             } else {
                                 coordinator.immersiveProbeOpen = false
@@ -735,6 +748,7 @@ public struct DashboardView: View {
             togglePill("Mirror", isOn: $coordinator.mirrorHorizontal) {
                 coordinator.applyCaptureSettings()
             }
+            togglePill("HUD", isOn: $coordinator.hudLiveEnabled) {}
             togglePill("Preview", isOn: $coordinator.previewEnabled) {
                 coordinator.applyCaptureSettings()
             }
@@ -950,8 +964,38 @@ private struct LiveOcularCard: View {
     }
 }
 
+private struct LiveCameraPreviewBox: View {
+    @ObservedObject var previewStore: PreviewImageStore
+    let syntheticDemoMode: Bool
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color.black.opacity(0.35))
+                .frame(width: 210, height: 158)
+            if let cg = previewStore.previewImage {
+                Image(decorative: cg, scale: 1.0)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: 210, height: 158)
+                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            } else {
+                VStack(spacing: 8) {
+                    Image(systemName: "person.crop.circle.badge.questionmark")
+                        .font(.system(size: 30))
+                        .foregroundStyle(Color.secondary)
+                    Text(syntheticDemoMode ? "Synthetic Demo Active" : "Camera Off (Opt-In)")
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                }
+            }
+        }
+    }
+}
+
 private struct LiveCameraCard: View {
     @ObservedObject var live: LiveTelemetryStore
+    let previewStore: PreviewImageStore
     let syntheticDemoMode: Bool
     let onQuickNeutral: () -> Void
 
@@ -982,27 +1026,10 @@ private struct LiveCameraCard: View {
             }
 
             HStack(spacing: 16) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color.black.opacity(0.35))
-                        .frame(width: 210, height: 158)
-                    if let cg = live.previewImage {
-                        Image(decorative: cg, scale: 1.0)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 210, height: 158)
-                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    } else {
-                        VStack(spacing: 8) {
-                            Image(systemName: "person.crop.circle.badge.questionmark")
-                                .font(.system(size: 30))
-                                .foregroundStyle(Color.secondary)
-                            Text(syntheticDemoMode ? "Synthetic Demo Active" : "Camera Off (Opt-In)")
-                                .font(.caption)
-                                .foregroundStyle(Color.secondary)
-                        }
-                    }
-                }
+                LiveCameraPreviewBox(
+                    previewStore: previewStore,
+                    syntheticDemoMode: syntheticDemoMode
+                )
 
                 VStack(alignment: .leading, spacing: 8) {
                     dashDiagRow("Format", "\(cap.resolution)  \(cap.pixelFormat)")
@@ -1362,6 +1389,7 @@ private struct EyePreviewCanvas: View {
                 .frame(width: 112, height: 112)
                 .clipShape(Circle())
             }
+            .drawingGroup()
 
             Text(title)
                 .font(.caption.weight(.semibold))

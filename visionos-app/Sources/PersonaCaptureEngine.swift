@@ -145,6 +145,8 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
     private var prevCheekSquintL: Float = 0
     private var prevBrowLowerR: Float = 0
     private var prevBrowLowerL: Float = 0
+    private var winkLatchSide: Int = 0 // +1 = Right winking (Left open), -1 = Left winking (Right open)
+    private var winkLatchHoldFrames: Int = 0
     private var baseBrowInnerDistIOD: Float = 0.34
     private var browInnerDistInitialized: Bool = false
     private var loopAMsRing: [Double] = Array(repeating: 0, count: 60)
@@ -531,8 +533,8 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         let skipANE = cfg.enableIdleGate && consecutiveStaticFrames >= 3
         let updateNeutral = isStaticFrame && cfg.micSilent && (now - staticSilenceStartTime > 1.0)
 
-        // Optional throttled live Persona camera preview (~4 Hz, 160px wide -> eliminates SwiftUI texture upload lag!)
-        if cfg.enablePreviewImage && (now - lastPreviewTime >= 0.25), let onPreviewImage {
+        // Optional throttled live Persona camera preview (~2 Hz, 160px wide -> near-zero GPU/SwiftUI overhead!)
+        if cfg.enablePreviewImage && (now - lastPreviewTime >= 0.50), let onPreviewImage {
             lastPreviewTime = now
             if let cg = renderDownsampledPreview(pixelBuffer: pixelBuffer, mirror: cfg.mirrorHorizontal) {
                 onPreviewImage(cg)
@@ -924,38 +926,53 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             )
         }
 
-        // Hard Unilateral Wink Isolation using calibrated winkOpenFloorLeft / winkOpenFloorRight!
-        // When closing ONE eye, keep the open eye strictly at EyeClosed = 0.00 as long as it stays
-        // above its calibrated sympathetic squint floor (preserving subtle EyeSquint without dipping closed).
+        // Ironclad Unilateral Wink Isolation with 3-frame release hysteresis!
+        // Apple Vision Pro Persona couples the opposite eyelid slightly during a wink; whenever one eye
+        // is clearly closing more than the other (asymDiff > 0.12) and the open eye stays above 0.28..0.32,
+        // keep the open eye strictly at EyeClosed = 0.00 and BlinkProb = 0.00 (converting mild sympathetic
+        // narrowing purely into natural EyeSquint, NEVER a bilateral blink!).
         if rightEyeMetrics.valid && leftEyeMetrics.valid {
             let ratioR = rightEyeMetrics.openRatio
             let ratioL = leftEyeMetrics.openRatio
             let asymDiff = ratioL - ratioR
-            if asymDiff > 0.13 && ratioR < 0.65 {
-                let floorL = max(0.30, min(0.78, profile.winkOpenFloorLeft - 0.06))
-                if ratioL >= floorL {
+            let bothFirmlyClosed = (ratioR < 0.26 && ratioL < 0.26)
+
+            if bothFirmlyClosed {
+                winkLatchSide = 0
+                winkLatchHoldFrames = 0
+            } else {
+                let floorL = min(0.32, max(0.24, profile.winkOpenFloorLeft - 0.14))
+                let floorR = min(0.32, max(0.24, profile.winkOpenFloorRight - 0.14))
+
+                let activeRightWink = (asymDiff > 0.12 && ratioR < 0.78 && ratioL >= floorL)
+                    || (ratioR < 0.36 && ratioL > 0.32)
+                let activeLeftWink = (asymDiff < -0.12 && ratioL < 0.78 && ratioR >= floorR)
+                    || (ratioL < 0.36 && ratioR > 0.32)
+
+                if activeRightWink {
+                    winkLatchSide = 1
+                    winkLatchHoldFrames = 3
+                } else if activeLeftWink {
+                    winkLatchSide = -1
+                    winkLatchHoldFrames = 3
+                } else if winkLatchHoldFrames > 0 {
+                    winkLatchHoldFrames -= 1
+                    if winkLatchHoldFrames == 0 {
+                        winkLatchSide = 0
+                    }
+                }
+
+                if winkLatchSide == 1 && ratioL >= floorL {
                     leftEyeMetrics.eyeClosed = 0.0
                     leftEyeMetrics.blinkProb = 0.0
-                } else {
-                    let rem = clamp01((floorL - ratioL) / max(0.15, floorL))
-                    leftEyeMetrics.eyeClosed = min(leftEyeMetrics.eyeClosed, rem)
-                    leftEyeMetrics.blinkProb *= rem
-                }
-                // Mirror open eye's clean gaze onto winking eye so eye contact stays steady during a wink
-                rightEyeMetrics.yawDeg = leftEyeMetrics.yawDeg
-                rightEyeMetrics.pitchDeg = leftEyeMetrics.pitchDeg
-            } else if asymDiff < -0.13 && ratioL < 0.65 {
-                let floorR = max(0.30, min(0.78, profile.winkOpenFloorRight - 0.06))
-                if ratioR >= floorR {
+                    rightEyeMetrics.yawDeg = leftEyeMetrics.yawDeg
+                    rightEyeMetrics.pitchDeg = leftEyeMetrics.pitchDeg
+                } else if winkLatchSide == -1 && ratioR >= floorR {
                     rightEyeMetrics.eyeClosed = 0.0
                     rightEyeMetrics.blinkProb = 0.0
-                } else {
-                    let rem = clamp01((floorR - ratioR) / max(0.15, floorR))
-                    rightEyeMetrics.eyeClosed = min(rightEyeMetrics.eyeClosed, rem)
-                    rightEyeMetrics.blinkProb *= rem
+                    leftEyeMetrics.yawDeg = rightEyeMetrics.yawDeg
+                    leftEyeMetrics.pitchDeg = rightEyeMetrics.pitchDeg
                 }
-                leftEyeMetrics.yawDeg = rightEyeMetrics.yawDeg
-                leftEyeMetrics.pitchDeg = rightEyeMetrics.pitchDeg
             }
         }
 

@@ -76,6 +76,7 @@ public struct ImmersiveProbeView: View {
             Attachment(id: "probe-hud") {
                 ImmersiveProbeHUDCard(
                     live: coordinator.live,
+                    previewStore: coordinator.previewStore,
                     anchorMode: anchorMode,
                     onCycleMode: {
                         anchorMode = anchorMode.next()
@@ -87,7 +88,6 @@ public struct ImmersiveProbeView: View {
                     onExit: {
                         Task {
                             anchorArmed = false
-                            openWindow(id: "main")
                             await dismissImmersiveSpace()
                         }
                     }
@@ -120,8 +120,11 @@ public struct ImmersiveProbeView: View {
             anchorDriver.detach()
             hudDragDriver.detach()
             coordinator.detachWorldTrackingForImmersive()
-            // Reopen the main Dashboard window cleanly if user exited via Digital Crown or Exit button
-            openWindow(id: "main")
+            // Reopen the main Dashboard window ONLY if it was dismissed (never spawn a duplicate menu!)
+            if !coordinator.mainWindowOpen {
+                coordinator.mainWindowOpen = true
+                openWindow(id: "main")
+            }
         }
     }
 
@@ -325,6 +328,7 @@ private extension TrackingCoordinator {
 /// `RealityView` closure never re-evaluates on telemetry ticks.
 private struct ImmersiveProbeHUDCard: View {
     @ObservedObject var live: LiveTelemetryStore
+    @ObservedObject var previewStore: PreviewImageStore
     let anchorMode: PersonaAnchorMode
     let onCycleMode: () -> Void
     let onCalibrateNeutral: () -> Void
@@ -356,7 +360,7 @@ private struct ImmersiveProbeHUDCard: View {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .fill(Color.black.opacity(0.35))
                         .frame(width: 170, height: 128)
-                    if let cg = live.previewImage {
+                    if let cg = previewStore.previewImage {
                         Image(decorative: cg, scale: 1.0)
                             .resizable()
                             .scaledToFill()
