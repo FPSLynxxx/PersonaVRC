@@ -30,28 +30,14 @@ public struct DashboardView: View {
     }
 
     private var compactPillBar: some View {
-        let t = coordinator.telemetry
-        return HStack(spacing: 14) {
-            statusPill(
-                label: t.capture.isRunning ? String(format: "Cam %.0f", t.capture.captureFPS) : "Cam Off",
-                color: t.capture.isRunning ? Color.green : Color.secondary
-            )
-            statusPill(
-                label: t.frame.state.rawValue,
-                color: stateColor(t.frame.state)
-            )
-            statusPill(
+        HStack(spacing: 14) {
+            LiveCompactStatusStrip(live: coordinator.live)
+            dashStatusPill(
                 label: coordinator.hasCustomCalibration
                     ? (coordinator.hasGazeCalibration ? "CAL: FULL" : "CAL: FACE")
                     : "NO CAL",
                 color: coordinator.hasCustomCalibration ? Color.mint : Color.orange
             )
-            Text("UDP: \(t.udp.packetsSent)")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(t.udp.enabled ? Color.cyan : Color.secondary)
-            if t.capture.isInterrupted {
-                statusPill(label: "INT", color: Color.orange)
-            }
             Button {
                 coordinator.toggleUDP(!coordinator.udpEnabled)
             } label: {
@@ -365,7 +351,7 @@ public struct DashboardView: View {
                     .foregroundStyle(Color.secondary)
             }
             Spacer()
-            statusPill(
+            dashStatusPill(
                 label: coordinator.hasCustomCalibration
                     ? (coordinator.hasGazeCalibration ? "CAL: FACE+GAZE" : "CAL: ACTIVE")
                     : "CAL: DEFAULT",
@@ -373,20 +359,7 @@ public struct DashboardView: View {
                     ? (coordinator.hasGazeCalibration ? Color.mint : Color.green)
                     : Color.orange
             )
-            statusPill(
-                label: coordinator.telemetry.frame.state.rawValue,
-                color: stateColor(coordinator.telemetry.frame.state)
-            )
-            statusPill(
-                label: String(format: "Synth %.0f Hz", coordinator.telemetry.synthFPS),
-                color: coordinator.telemetry.synthFPS > 80 ? Color.green : Color.orange
-            )
-            statusPill(
-                label: coordinator.telemetry.capture.isRunning
-                    ? String(format: "Cam %.1f fps", coordinator.telemetry.capture.captureFPS)
-                    : "Cam Idle",
-                color: coordinator.telemetry.capture.isRunning ? Color.cyan : Color.secondary
-            )
+            LiveHeaderStatusPills(live: coordinator.live)
             Button {
                 compactMode = true
             } label: {
@@ -403,408 +376,47 @@ public struct DashboardView: View {
         .background(Color.black.opacity(0.18), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
     }
 
-    // MARK: - Left Column: Live Eye/Face Preview + Persona Camera Feed
+    // MARK: - Left Column: Live Eye/Face Preview + Persona Camera Feed (Isolated Live Subviews)
 
     private var leftColumn: some View {
         VStack(spacing: 18) {
-            ocularVisualizerCard
-            personaCameraCard
+            LiveOcularCard(live: coordinator.live)
+            LiveCameraCard(
+                live: coordinator.live,
+                syntheticDemoMode: coordinator.syntheticDemoMode,
+                onQuickNeutral: { coordinator.calibrateNeutralFace() }
+            )
             if coordinator.showDebugPanel {
-                tongueCheekDebugCard
+                LiveDebugCard(
+                    live: coordinator.live,
+                    perEyeGazeEnabled: coordinator.perEyeGazeEnabled
+                )
             }
         }
         .frame(maxWidth: .infinity)
-    }
-
-    private var tongueCheekDebugCard: some View {
-        let cap = coordinator.telemetry.capture
-        let dbg = cap.debug
-        let t = coordinator.telemetry
-        let biteLabel: String
-        if dbg.restingBiteAsym > 0.16 {
-            biteLabel = String(format: "Overbite (%+.2f)", dbg.restingBiteAsym)
-        } else if dbg.restingBiteAsym < -0.16 {
-            biteLabel = String(format: "Underbite (%+.2f)", dbg.restingBiteAsym)
-        } else {
-            biteLabel = String(format: "Balanced (%+.2f)", dbg.restingBiteAsym)
-        }
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("Profiler & Tongue / Cheek / Bite / Gaze Debug", systemImage: "waveform.path.ecg")
-                    .font(.headline)
-                Spacer()
-                statusPill(
-                    label: dbg.biteCancelEnabled ? "BITE CANCEL ON" : "BITE RAW",
-                    color: dbg.biteCancelEnabled ? Color.mint : Color.orange
-                )
-            }
-
-            VStack(alignment: .leading, spacing: 6) {
-                // 0. Live On-Device Profiler strip (also streamed to PC:9097 at 2 Hz!)
-                HStack(spacing: 8) {
-                    Text("Perf")
-                        .font(.caption.bold().monospaced())
-                        .foregroundStyle(Color.green)
-                        .frame(width: 56, alignment: .leading)
-                    Text(
-                        String(
-                            format: "Vis %.1fms Prb %.1fms A:%.1f(p95 %.1f) 90Hz %.0fus | %.0fMB ",
-                            cap.visionMs, cap.probeMs, cap.loopATotalMs, cap.loopAP95Ms,
-                            t.synthTickUs, t.memoryMB
-                        ) + t.thermalState
-                    )
-                    .font(.caption2.monospacedDigit())
-                    .lineLimit(1)
-                }
-
-                Divider().opacity(0.25)
-                // 1. Tongue probe live telemetry
-                HStack(spacing: 8) {
-                    Text("Tongue")
-                        .font(.caption.bold().monospaced())
-                        .foregroundStyle(Color.pink)
-                        .frame(width: 56, alignment: .leading)
-                    Text(String(
-                        format: "Pink %.2f (In %.2f Out %.2f) | Flr %.2f..%.2f | Out %.2f",
-                        dbg.tonguePinkRatio, dbg.tongueInnerPink, dbg.tongueOuterPink,
-                        dbg.tongueFloor, dbg.tonguePeak, dbg.tongueOut
-                    ))
-                    .font(.caption2.monospacedDigit())
-                    .lineLimit(1)
-                }
-                HStack(spacing: 8) {
-                    Text("  RGB")
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(Color.secondary)
-                        .frame(width: 56, alignment: .leading)
-                    Text(
-                        "(\(dbg.tongueMeanR),\(dbg.tongueMeanG),\(dbg.tongueMeanB)) Red "
-                        + String(format: "%+d", dbg.tongueMeanRedness)
-                        + " | Gate:\(dbg.tongueGateOpen ? "OPEN" : "SHUT") | "
-                        + String(format: "Dir(%+.2f,%+.2f)", dbg.tongueU, dbg.tongueV)
-                    )
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(dbg.tongueGateOpen ? Color.primary : Color.secondary)
-                    .lineLimit(1)
-                }
-
-                Divider().opacity(0.25)
-
-                // 2. CheekPuff & CheekSuck independent L/R live telemetry
-                HStack(spacing: 8) {
-                    Text("Cheeks")
-                        .font(.caption.bold().monospaced())
-                        .foregroundStyle(Color.cyan)
-                        .frame(width: 56, alignment: .leading)
-                    Text(String(
-                        format: "R(%+.1f%% sh%+.2f) P:%.2f S:%.2f | L(%+.1f%% sh%+.2f) P:%.2f S:%.2f",
-                        dbg.cheekExpandRPct, dbg.cheekShadeDeltaR, dbg.cheekPuffR, dbg.cheekSuckR,
-                        dbg.cheekExpandLPct, dbg.cheekShadeDeltaL, dbg.cheekPuffL, dbg.cheekSuckL
-                    ))
-                    .font(.caption2.monospacedDigit())
-                    .lineLimit(1)
-                }
-
-                Divider().opacity(0.25)
-
-                // 3. Resting Bite / LipSuck cancellation live telemetry
-                HStack(spacing: 8) {
-                    Text("Bite")
-                        .font(.caption.bold().monospaced())
-                        .foregroundStyle(Color.mint)
-                        .frame(width: 56, alignment: .leading)
-                    Text(
-                        "\(biteLabel) | "
-                        + String(
-                            format: "Up %.2f/%.2f Lo %.2f/%.2f Gap %.2f/%.2f",
-                            dbg.upperLipBand, dbg.upperLipBase,
-                            dbg.lowerLipBand, dbg.lowerLipBase, dbg.innerGap, dbg.innerGapBase
-                        )
-                    )
-                    .font(.caption2.monospacedDigit())
-                    .lineLimit(1)
-                }
-                HStack(spacing: 8) {
-                    Text("  Lips")
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(Color.secondary)
-                        .frame(width: 56, alignment: .leading)
-                    Text(String(
-                        format: "LipSuck U:%.2f L:%.2f | MouthPress:%.2f",
-                        dbg.lipSuckUpper, dbg.lipSuckLower, dbg.mouthPress
-                    ))
-                    .font(.caption2.monospacedDigit())
-                    .foregroundStyle(Color.secondary)
-                    .lineLimit(1)
-                }
-
-                Divider().opacity(0.25)
-
-                // 4. Per-Eye Gaze calibration, raw deltas & Down->X inward coupling
-                HStack(spacing: 8) {
-                    Text("Gaze")
-                        .font(.caption.bold().monospaced())
-                        .foregroundStyle(Color.yellow)
-                        .frame(width: 56, alignment: .leading)
-                    Text(
-                        "\(coordinator.perEyeGazeEnabled ? "PerEye" : "Conj") Cal:\(dbg.gazeCalibrated ? "YES" : "DEF") | "
-                        + String(
-                            format: "R(%+.2f,%+.2f) L(%+.2f,%+.2f) DnX(%+.2f,%+.2f)",
-                            dbg.rawPupilDXRight, dbg.rawPupilDYRight,
-                            dbg.rawPupilDXLeft, dbg.rawPupilDYLeft,
-                            dbg.downCrossXRight, dbg.downCrossXLeft
-                        )
-                    )
-                    .font(.caption2.monospacedDigit())
-                    .lineLimit(1)
-                }
-            }
-        }
-        .padding(16)
-        .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-    }
-
-    private var ocularVisualizerCard: some View {
-        let frame = coordinator.telemetry.frame
-        return VStack(alignment: .leading, spacing: 14) {
-            HStack {
-                Label("Live 90 Hz Ocular Preview", systemImage: "eye.circle.fill")
-                    .font(.headline)
-                Spacer()
-                if frame.blinkLatchActive {
-                    statusPill(label: "BLINK ROLLBACK", color: Color.purple)
-                }
-                if frame.micPlosivePulseActive {
-                    statusPill(label: "P/B/M PULSE", color: Color.pink)
-                }
-            }
-
-            HStack(spacing: 28) {
-                EyePreviewCanvas(
-                    title: "Right Eye (Anat.)",
-                    yawDeg: frame.yawRightDeg,
-                    pitchDeg: frame.pitchRightDeg,
-                    closed: frame.eyeClosedRight
-                )
-                EyePreviewCanvas(
-                    title: "Left Eye (Anat.)",
-                    yawDeg: frame.yawLeftDeg,
-                    pitchDeg: frame.pitchLeftDeg,
-                    closed: frame.eyeClosedLeft
-                )
-            }
-            .frame(maxWidth: .infinity)
-
-            HStack(spacing: 18) {
-                metricBadge(
-                    title: "Vergence",
-                    value: String(format: "%.1f°", frame.convergenceDeg),
-                    accent: Color.cyan
-                )
-                metricBadge(
-                    title: "VOR ΔYaw",
-                    value: String(format: "%+.1f°", frame.vorDeltaYawDeg),
-                    accent: coordinator.telemetry.headTrackingActive ? Color.green : Color.secondary
-                )
-                metricBadge(
-                    title: "VOR ΔPitch",
-                    value: String(format: "%+.1f°", frame.vorDeltaPitchDeg),
-                    accent: coordinator.telemetry.headTrackingActive ? Color.green : Color.secondary
-                )
-                metricBadge(
-                    title: "Flags",
-                    value: flagsSummary(frame.flags),
-                    accent: frame.flags.contains(.faceValid) ? Color.green : Color.orange
-                )
-            }
-        }
-        .padding(18)
-        .background(Color.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-    }
-
-    private var personaCameraCard: some View {
-        let cap = coordinator.telemetry.capture
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Label("Loop A: Persona Virtual Camera", systemImage: "video.fill")
-                    .font(.headline)
-                Spacer()
-                if cap.faceDetected && cap.debug.pitchDriftWarning {
-                    Button {
-                        coordinator.calibrateNeutralFace()
-                    } label: {
-                        Text("Pitch Drift — Neutral")
-                            .font(.caption2.bold())
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Color.orange)
-                    .buttonBorderShape(.capsule)
-                    .contentShape(Capsule())
-                    .hoverEffect(.highlight)
-                } else {
-                    Text(cap.cameraName)
-                        .font(.caption)
-                        .foregroundStyle(Color.secondary)
-                }
-            }
-
-            HStack(spacing: 16) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color.black.opacity(0.35))
-                        .frame(width: 210, height: 158)
-                    if let cg = coordinator.previewImage {
-                        Image(decorative: cg, scale: 1.0)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: 210, height: 158)
-                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                    } else {
-                        VStack(spacing: 8) {
-                            Image(systemName: "person.crop.circle.badge.questionmark")
-                                .font(.system(size: 30))
-                                .foregroundStyle(Color.secondary)
-                            Text(coordinator.syntheticDemoMode ? "Synthetic Demo Active" : "Camera Off (Opt-In)")
-                                .font(.caption)
-                                .foregroundStyle(Color.secondary)
-                        }
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    diagRow("Format", "\(cap.resolution)  \(cap.pixelFormat)")
-                    diagRow("Luma Δ", String(format: "%.2f / 255", cap.lumaDelta))
-                    diagRow("Idle Gate", cap.idleGateActive ? "SKIPPED (0% NPU)" : "ACTIVE")
-                    diagRow("Skipped", "\(cap.idleSkippedFrames) / \(cap.totalFrames) frames")
-                    diagRow("Face Lock", cap.faceDetected ? "YES" : "NO")
-                    diagRow("Session", cap.isInterrupted ? "INT: \(cap.interruptionReason)" : cap.interruptionReason)
-                    if let err = cap.lastError {
-                        Text(err)
-                            .font(.caption2)
-                            .foregroundStyle(Color.orange)
-                            .lineLimit(2)
-                    }
-                }
-                Spacer(minLength: 0)
-            }
-        }
-        .padding(18)
-        .background(Color.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
     }
 
     // MARK: - Right Column: ANE Audit + Top UE Weights + UDP Transport
 
     private var rightColumn: some View {
         VStack(spacing: 18) {
-            aneAuditCard
-            expressionsCard
+            LiveANECard(live: coordinator.live)
+            LiveExpressionsCard(live: coordinator.live)
             udpTransportCard
         }
         .frame(maxWidth: .infinity)
     }
 
-    private var aneAuditCard: some View {
-        let audit = coordinator.telemetry.aneAudit
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("Stateful ANE (MLState + MLComputePlan)", systemImage: "cpu.fill")
-                    .font(.headline)
-                Spacer()
-                statusPill(
-                    label: audit.modelLoaded ? "0% GPU" : "No Model",
-                    color: audit.modelLoaded && audit.gpuOperations == 0 ? Color.green : Color.orange
-                )
-            }
-
-            Text(audit.statusMessage)
-                .font(.caption)
-                .foregroundStyle(Color.secondary)
-
-            HStack(spacing: 14) {
-                metricBadge(
-                    title: "ANE Ops",
-                    value: "\(audit.aneOperations)/\(audit.totalOperations)",
-                    accent: Color.mint
-                )
-                metricBadge(
-                    title: "p50 Latency",
-                    value: String(format: "%.2f ms", coordinator.telemetry.aneP50Ms),
-                    accent: Color.cyan
-                )
-                metricBadge(
-                    title: "p95 Latency",
-                    value: String(format: "%.2f ms", coordinator.telemetry.aneP95Ms),
-                    accent: Color.blue
-                )
-                metricBadge(
-                    title: "Runs",
-                    value: "\(coordinator.telemetry.aneInferenceCount)",
-                    accent: Color.indigo
-                )
-            }
-        }
-        .padding(18)
-        .background(Color.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-    }
-
-    private var expressionsCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("Live Unified Expressions (102B Blob)", systemImage: "face.smiling.inverse")
-                    .font(.headline)
-                Spacer()
-                Text("Asymmetric 1€")
-                    .font(.caption)
-                    .foregroundStyle(Color.secondary)
-            }
-
-            VStack(spacing: 7) {
-                ForEach(Array(coordinator.telemetry.topExpressions.enumerated()), id: \.offset) { _, item in
-                    HStack(spacing: 10) {
-                        Text(item.name)
-                            .font(.caption.monospaced())
-                            .frame(width: 122, alignment: .leading)
-                        GeometryReader { geo in
-                            ZStack(alignment: .leading) {
-                                Capsule().fill(Color.white.opacity(0.12))
-                                Capsule()
-                                    .fill(Color.cyan.opacity(0.85))
-                                    .frame(width: max(2, geo.size.width * CGFloat(min(max(item.value, 0), 1))))
-                            }
-                        }
-                        .frame(height: 8)
-                        Text(String(format: "%.2f", item.value))
-                            .font(.caption2.monospacedDigit())
-                            .frame(width: 34, alignment: .trailing)
-                    }
-                }
-            }
-        }
-        .padding(18)
-        .background(Color.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-    }
-
     private var udpTransportCard: some View {
-        let udp = coordinator.telemetry.udp
-        return VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("PC VRChat UDP Uplink (108B @ 90 Hz)", systemImage: "wifi")
                     .font(.headline)
                 Spacer()
-                statusPill(
-                    label: udp.pcLinked ? "PC: \(udp.pcLinkSource)" : "PC: WAIT",
-                    color: udp.pcLinked ? Color.green : Color.secondary
-                )
-                statusPill(
-                    label: udp.wmmVoiceQueueActive ? "WMM AC_VO" : "Socket Off",
-                    color: udp.wmmVoiceQueueActive ? Color.mint : Color.secondary
-                )
+                LiveUDPStatusPills(live: coordinator.live)
             }
 
-            // Row 1: IP + Port + Stream button (plenty of room, never clipped!)
+            // Row 1: IP + Port + Stream button (100% isolated from 5 Hz telemetry ticks!)
             HStack(spacing: 12) {
                 TextField("PC IP", text: $coordinator.targetHost)
                     .textFieldStyle(.roundedBorder)
@@ -835,7 +447,7 @@ public struct DashboardView: View {
                     .foregroundStyle(Color.secondary)
                 Button {
                     coordinator.targetPortText = "9095"
-                    if coordinator.udpEnabled { coordinator.applyUDPSettings() }
+                    if coordinator.udpEnabled { coordinator.applyUDPSettings() } else { coordinator.saveSettings() }
                 } label: {
                     Text("9095 · Direct VRCFT")
                         .font(.caption.bold())
@@ -851,7 +463,7 @@ public struct DashboardView: View {
 
                 Button {
                     coordinator.targetPortText = "9096"
-                    if coordinator.udpEnabled { coordinator.applyUDPSettings() }
+                    if coordinator.udpEnabled { coordinator.applyUDPSettings() } else { coordinator.saveSettings() }
                 } label: {
                     Text("9096 · PersonaDeck")
                         .font(.caption.bold())
@@ -867,21 +479,7 @@ public struct DashboardView: View {
                 Spacer(minLength: 0)
             }
 
-            HStack(spacing: 16) {
-                Text("Sent: \(udp.packetsSent) pkts")
-                    .font(.caption.monospacedDigit())
-                Text("Diag(:9097): \(udp.diagPacketsSent)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(coordinator.diagUplinkEnabled ? Color.cyan : Color.secondary)
-                Text("Errors: \(udp.sendErrors)")
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(udp.sendErrors > 0 ? Color.orange : Color.secondary)
-                if let err = udp.lastError {
-                    Text(err)
-                        .font(.caption2)
-                        .foregroundStyle(Color.orange)
-                }
-            }
+            LiveUDPCountersRow(live: coordinator.live, diagUplinkEnabled: coordinator.diagUplinkEnabled)
         }
         .padding(18)
         .background(Color.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
@@ -1184,56 +782,530 @@ public struct DashboardView: View {
         .contentShape(Capsule())
         .hoverEffect(.highlight)
     }
+}
 
-    private func statusPill(label: String, color: Color) -> some View {
-        Text(label)
-            .font(.caption.bold().monospaced())
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(color.opacity(0.22), in: Capsule())
-            .foregroundStyle(color)
+// MARK: - Shared Lightweight HUD Helpers
+
+private func dashStatusPill(label: String, color: Color) -> some View {
+    Text(label)
+        .font(.caption.bold().monospaced())
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(color.opacity(0.22), in: Capsule())
+        .foregroundStyle(color)
+}
+
+private func dashMetricBadge(title: String, value: String, accent: Color) -> some View {
+    VStack(alignment: .leading, spacing: 3) {
+        Text(title)
+            .font(.caption2)
+            .foregroundStyle(Color.secondary)
+        Text(value)
+            .font(.subheadline.bold().monospacedDigit())
+            .foregroundStyle(accent)
     }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .padding(10)
+    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+}
 
-    private func metricBadge(title: String, value: String, accent: Color) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(title)
-                .font(.caption2)
-                .foregroundStyle(Color.secondary)
-            Text(value)
-                .font(.subheadline.bold().monospacedDigit())
-                .foregroundStyle(accent)
+private func dashDiagRow(_ key: String, _ value: String) -> some View {
+    HStack {
+        Text(key)
+            .font(.caption)
+            .foregroundStyle(Color.secondary)
+            .frame(width: 68, alignment: .leading)
+        Text(value)
+            .font(.caption.monospacedDigit())
+            .lineLimit(1)
+    }
+}
+
+private func dashStateColor(_ state: OculomotorState) -> Color {
+    switch state {
+    case .fixation: return Color.green
+    case .saccade: return Color.cyan
+    case .blinkLatch: return Color.purple
+    }
+}
+
+private func dashFlagsSummary(_ flags: TrackingStatusFlags) -> String {
+    var parts: [String] = []
+    if flags.contains(.faceValid) { parts.append("FACE") }
+    if flags.contains(.eyesValid) { parts.append("EYES") }
+    if flags.contains(.occluded) { parts.append("OCC") }
+    return parts.isEmpty ? "NONE" : parts.joined(separator: "+")
+}
+
+// MARK: - Isolated 5 Hz Live Subviews (Zero Re-Evaluation of Buttons, Hover Effects, or TextFields!)
+
+private struct LiveCompactStatusStrip: View {
+    @ObservedObject var live: LiveTelemetryStore
+
+    var body: some View {
+        let t = live.telemetry
+        HStack(spacing: 12) {
+            dashStatusPill(
+                label: t.capture.isRunning ? String(format: "Cam %.0f", t.capture.captureFPS) : "Cam Off",
+                color: t.capture.isRunning ? Color.green : Color.secondary
+            )
+            dashStatusPill(
+                label: t.frame.state.rawValue,
+                color: dashStateColor(t.frame.state)
+            )
+            Text("UDP: \(t.udp.packetsSent)")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(t.udp.enabled ? Color.cyan : Color.secondary)
+            if t.capture.isInterrupted {
+                dashStatusPill(label: "INT", color: Color.orange)
+            }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
-        .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
+}
 
-    private func diagRow(_ key: String, _ value: String) -> some View {
-        HStack {
-            Text(key)
+private struct LiveHeaderStatusPills: View {
+    @ObservedObject var live: LiveTelemetryStore
+
+    var body: some View {
+        let t = live.telemetry
+        HStack(spacing: 12) {
+            dashStatusPill(
+                label: t.frame.state.rawValue,
+                color: dashStateColor(t.frame.state)
+            )
+            dashStatusPill(
+                label: String(format: "Synth %.0f Hz", t.synthFPS),
+                color: t.synthFPS > 80 ? Color.green : Color.orange
+            )
+            dashStatusPill(
+                label: t.capture.isRunning
+                    ? String(format: "Cam %.1f fps", t.capture.captureFPS)
+                    : "Cam Idle",
+                color: t.capture.isRunning ? Color.cyan : Color.secondary
+            )
+        }
+    }
+}
+
+private struct LiveOcularCard: View {
+    @ObservedObject var live: LiveTelemetryStore
+
+    var body: some View {
+        let t = live.telemetry
+        let frame = t.frame
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("Live 90 Hz Ocular Preview", systemImage: "eye.circle.fill")
+                    .font(.headline)
+                Spacer()
+                if frame.blinkLatchActive {
+                    dashStatusPill(label: "BLINK ROLLBACK", color: Color.purple)
+                }
+                if frame.micPlosivePulseActive {
+                    dashStatusPill(label: "P/B/M PULSE", color: Color.pink)
+                }
+            }
+
+            HStack(spacing: 28) {
+                EyePreviewCanvas(
+                    title: "Right Eye (Anat.)",
+                    yawDeg: frame.yawRightDeg,
+                    pitchDeg: frame.pitchRightDeg,
+                    closed: frame.eyeClosedRight
+                )
+                EyePreviewCanvas(
+                    title: "Left Eye (Anat.)",
+                    yawDeg: frame.yawLeftDeg,
+                    pitchDeg: frame.pitchLeftDeg,
+                    closed: frame.eyeClosedLeft
+                )
+            }
+            .frame(maxWidth: .infinity)
+
+            HStack(spacing: 18) {
+                dashMetricBadge(
+                    title: "Vergence",
+                    value: String(format: "%.1f°", frame.convergenceDeg),
+                    accent: Color.cyan
+                )
+                dashMetricBadge(
+                    title: "VOR ΔYaw",
+                    value: String(format: "%+.1f°", frame.vorDeltaYawDeg),
+                    accent: t.headTrackingActive ? Color.green : Color.secondary
+                )
+                dashMetricBadge(
+                    title: "VOR ΔPitch",
+                    value: String(format: "%+.1f°", frame.vorDeltaPitchDeg),
+                    accent: t.headTrackingActive ? Color.green : Color.secondary
+                )
+                dashMetricBadge(
+                    title: "Flags",
+                    value: dashFlagsSummary(frame.flags),
+                    accent: frame.flags.contains(.faceValid) ? Color.green : Color.orange
+                )
+            }
+        }
+        .padding(18)
+        .background(Color.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+}
+
+private struct LiveCameraCard: View {
+    @ObservedObject var live: LiveTelemetryStore
+    let syntheticDemoMode: Bool
+    let onQuickNeutral: () -> Void
+
+    var body: some View {
+        let cap = live.telemetry.capture
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Loop A: Persona Virtual Camera", systemImage: "video.fill")
+                    .font(.headline)
+                Spacer()
+                if cap.faceDetected && cap.debug.pitchDriftWarning {
+                    Button(action: onQuickNeutral) {
+                        Text("Pitch Drift — Neutral")
+                            .font(.caption2.bold())
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color.orange)
+                    .buttonBorderShape(.capsule)
+                    .contentShape(Capsule())
+                    .hoverEffect(.highlight)
+                } else {
+                    Text(cap.cameraName)
+                        .font(.caption)
+                        .foregroundStyle(Color.secondary)
+                }
+            }
+
+            HStack(spacing: 16) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(Color.black.opacity(0.35))
+                        .frame(width: 210, height: 158)
+                    if let cg = live.previewImage {
+                        Image(decorative: cg, scale: 1.0)
+                            .resizable()
+                            .scaledToFill()
+                            .frame(width: 210, height: 158)
+                            .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    } else {
+                        VStack(spacing: 8) {
+                            Image(systemName: "person.crop.circle.badge.questionmark")
+                                .font(.system(size: 30))
+                                .foregroundStyle(Color.secondary)
+                            Text(syntheticDemoMode ? "Synthetic Demo Active" : "Camera Off (Opt-In)")
+                                .font(.caption)
+                                .foregroundStyle(Color.secondary)
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    dashDiagRow("Format", "\(cap.resolution)  \(cap.pixelFormat)")
+                    dashDiagRow("Luma Δ", String(format: "%.2f / 255", cap.lumaDelta))
+                    dashDiagRow("Idle Gate", cap.idleGateActive ? "SKIPPED (0% NPU)" : "ACTIVE")
+                    dashDiagRow("Skipped", "\(cap.idleSkippedFrames) / \(cap.totalFrames) frames")
+                    dashDiagRow("Face Lock", cap.faceDetected ? "YES" : "NO")
+                    dashDiagRow("Session", cap.isInterrupted ? "INT: \(cap.interruptionReason)" : cap.interruptionReason)
+                    if let err = cap.lastError {
+                        Text(err)
+                            .font(.caption2)
+                            .foregroundStyle(Color.orange)
+                            .lineLimit(2)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(18)
+        .background(Color.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+}
+
+private struct LiveDebugCard: View {
+    @ObservedObject var live: LiveTelemetryStore
+    let perEyeGazeEnabled: Bool
+
+    var body: some View {
+        let t = live.telemetry
+        let cap = t.capture
+        let dbg = cap.debug
+        let biteLabel: String
+        if dbg.restingBiteAsym > 0.16 {
+            biteLabel = String(format: "Overbite (%+.2f)", dbg.restingBiteAsym)
+        } else if dbg.restingBiteAsym < -0.16 {
+            biteLabel = String(format: "Underbite (%+.2f)", dbg.restingBiteAsym)
+        } else {
+            biteLabel = String(format: "Balanced (%+.2f)", dbg.restingBiteAsym)
+        }
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Profiler & Tongue / Cheek / Bite / Gaze Debug", systemImage: "waveform.path.ecg")
+                    .font(.headline)
+                Spacer()
+                dashStatusPill(
+                    label: dbg.biteCancelEnabled ? "BITE CANCEL ON" : "BITE RAW",
+                    color: dbg.biteCancelEnabled ? Color.mint : Color.orange
+                )
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text("Perf")
+                        .font(.caption.bold().monospaced())
+                        .foregroundStyle(Color.green)
+                        .frame(width: 56, alignment: .leading)
+                    Text(
+                        String(
+                            format: "Vis %.1fms Prb %.1fms A:%.1f(p95 %.1f) 90Hz %.0fus | %.0fMB ",
+                            cap.visionMs, cap.probeMs, cap.loopATotalMs, cap.loopAP95Ms,
+                            t.synthTickUs, t.memoryMB
+                        ) + t.thermalState
+                    )
+                    .font(.caption2.monospacedDigit())
+                    .lineLimit(1)
+                }
+
+                Divider().opacity(0.25)
+
+                HStack(spacing: 8) {
+                    Text("Tongue")
+                        .font(.caption.bold().monospaced())
+                        .foregroundStyle(Color.pink)
+                        .frame(width: 56, alignment: .leading)
+                    Text(String(
+                        format: "Pink %.2f (In %.2f Out %.2f) | Flr %.2f..%.2f | Out %.2f",
+                        dbg.tonguePinkRatio, dbg.tongueInnerPink, dbg.tongueOuterPink,
+                        dbg.tongueFloor, dbg.tonguePeak, dbg.tongueOut
+                    ))
+                    .font(.caption2.monospacedDigit())
+                    .lineLimit(1)
+                }
+                HStack(spacing: 8) {
+                    Text("  RGB")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(Color.secondary)
+                        .frame(width: 56, alignment: .leading)
+                    Text(
+                        "(\(dbg.tongueMeanR),\(dbg.tongueMeanG),\(dbg.tongueMeanB)) Red "
+                        + String(format: "%+d", dbg.tongueMeanRedness)
+                        + " | Gate:\(dbg.tongueGateOpen ? "OPEN" : "SHUT") | "
+                        + String(format: "Dir(%+.2f,%+.2f)", dbg.tongueU, dbg.tongueV)
+                    )
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(dbg.tongueGateOpen ? Color.primary : Color.secondary)
+                    .lineLimit(1)
+                }
+
+                Divider().opacity(0.25)
+
+                HStack(spacing: 8) {
+                    Text("Cheeks")
+                        .font(.caption.bold().monospaced())
+                        .foregroundStyle(Color.cyan)
+                        .frame(width: 56, alignment: .leading)
+                    Text(String(
+                        format: "R(%+.1f%% sh%+.2f) P:%.2f S:%.2f | L(%+.1f%% sh%+.2f) P:%.2f S:%.2f",
+                        dbg.cheekExpandRPct, dbg.cheekShadeDeltaR, dbg.cheekPuffR, dbg.cheekSuckR,
+                        dbg.cheekExpandLPct, dbg.cheekShadeDeltaL, dbg.cheekPuffL, dbg.cheekSuckL
+                    ))
+                    .font(.caption2.monospacedDigit())
+                    .lineLimit(1)
+                }
+
+                Divider().opacity(0.25)
+
+                HStack(spacing: 8) {
+                    Text("Bite")
+                        .font(.caption.bold().monospaced())
+                        .foregroundStyle(Color.mint)
+                        .frame(width: 56, alignment: .leading)
+                    Text(
+                        "\(biteLabel) | "
+                        + String(
+                            format: "Up %.2f/%.2f Lo %.2f/%.2f Gap %.2f/%.2f",
+                            dbg.upperLipBand, dbg.upperLipBase,
+                            dbg.lowerLipBand, dbg.lowerLipBase, dbg.innerGap, dbg.innerGapBase
+                        )
+                    )
+                    .font(.caption2.monospacedDigit())
+                    .lineLimit(1)
+                }
+                HStack(spacing: 8) {
+                    Text("  Lips")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(Color.secondary)
+                        .frame(width: 56, alignment: .leading)
+                    Text(String(
+                        format: "LipSuck U:%.2f L:%.2f | MouthPress:%.2f",
+                        dbg.lipSuckUpper, dbg.lipSuckLower, dbg.mouthPress
+                    ))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(Color.secondary)
+                    .lineLimit(1)
+                }
+
+                Divider().opacity(0.25)
+
+                HStack(spacing: 8) {
+                    Text("Gaze")
+                        .font(.caption.bold().monospaced())
+                        .foregroundStyle(Color.yellow)
+                        .frame(width: 56, alignment: .leading)
+                    Text(
+                        "\(perEyeGazeEnabled ? "PerEye" : "Conj") Cal:\(dbg.gazeCalibrated ? "YES" : "DEF") | "
+                        + String(
+                            format: "R(%+.2f,%+.2f) L(%+.2f,%+.2f) DnX(%+.2f,%+.2f)",
+                            dbg.rawPupilDXRight, dbg.rawPupilDYRight,
+                            dbg.rawPupilDXLeft, dbg.rawPupilDYLeft,
+                            dbg.downCrossXRight, dbg.downCrossXLeft
+                        )
+                    )
+                    .font(.caption2.monospacedDigit())
+                    .lineLimit(1)
+                }
+            }
+        }
+        .padding(16)
+        .background(Color.black.opacity(0.24), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+}
+
+private struct LiveANECard: View {
+    @ObservedObject var live: LiveTelemetryStore
+
+    var body: some View {
+        let t = live.telemetry
+        let audit = t.aneAudit
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Stateful ANE (MLState + MLComputePlan)", systemImage: "cpu.fill")
+                    .font(.headline)
+                Spacer()
+                dashStatusPill(
+                    label: audit.modelLoaded ? "0% GPU" : "No Model",
+                    color: audit.modelLoaded && audit.gpuOperations == 0 ? Color.green : Color.orange
+                )
+            }
+
+            Text(audit.statusMessage)
                 .font(.caption)
                 .foregroundStyle(Color.secondary)
-                .frame(width: 68, alignment: .leading)
-            Text(value)
+
+            HStack(spacing: 14) {
+                dashMetricBadge(
+                    title: "ANE Ops",
+                    value: "\(audit.aneOperations)/\(audit.totalOperations)",
+                    accent: Color.mint
+                )
+                dashMetricBadge(
+                    title: "p50 Latency",
+                    value: String(format: "%.2f ms", t.aneP50Ms),
+                    accent: Color.cyan
+                )
+                dashMetricBadge(
+                    title: "p95 Latency",
+                    value: String(format: "%.2f ms", t.aneP95Ms),
+                    accent: Color.blue
+                )
+                dashMetricBadge(
+                    title: "Runs",
+                    value: "\(t.aneInferenceCount)",
+                    accent: Color.indigo
+                )
+            }
+        }
+        .padding(18)
+        .background(Color.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+}
+
+private struct LiveExpressionsCard: View {
+    @ObservedObject var live: LiveTelemetryStore
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Live Unified Expressions (102B Blob)", systemImage: "face.smiling.inverse")
+                    .font(.headline)
+                Spacer()
+                Text("Asymmetric 1€")
+                    .font(.caption)
+                    .foregroundStyle(Color.secondary)
+            }
+
+            // Fixed-width bars (zero GeometryReader layout thrashing inside ScrollView!)
+            VStack(spacing: 7) {
+                ForEach(Array(live.telemetry.topExpressions.enumerated()), id: \.offset) { _, item in
+                    HStack(spacing: 10) {
+                        Text(item.name)
+                            .font(.caption.monospaced())
+                            .frame(width: 122, alignment: .leading)
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Color.white.opacity(0.12))
+                                .frame(width: 220, height: 8)
+                            Capsule()
+                                .fill(Color.cyan.opacity(0.85))
+                                .frame(width: max(2, 220 * CGFloat(min(max(item.value, 0), 1))), height: 8)
+                        }
+                        Spacer(minLength: 0)
+                        Text(String(format: "%.2f", item.value))
+                            .font(.caption2.monospacedDigit())
+                            .frame(width: 34, alignment: .trailing)
+                    }
+                }
+            }
+        }
+        .padding(18)
+        .background(Color.black.opacity(0.20), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+    }
+}
+
+private struct LiveUDPStatusPills: View {
+    @ObservedObject var live: LiveTelemetryStore
+
+    var body: some View {
+        let udp = live.telemetry.udp
+        HStack(spacing: 8) {
+            dashStatusPill(
+                label: udp.pcLinked ? "PC: \(udp.pcLinkSource)" : "PC: WAIT",
+                color: udp.pcLinked ? Color.green : Color.secondary
+            )
+            dashStatusPill(
+                label: udp.wmmVoiceQueueActive ? "WMM AC_VO" : "Socket Off",
+                color: udp.wmmVoiceQueueActive ? Color.mint : Color.secondary
+            )
+        }
+    }
+}
+
+private struct LiveUDPCountersRow: View {
+    @ObservedObject var live: LiveTelemetryStore
+    let diagUplinkEnabled: Bool
+
+    var body: some View {
+        let udp = live.telemetry.udp
+        HStack(spacing: 16) {
+            Text("Sent: \(udp.packetsSent) pkts")
                 .font(.caption.monospacedDigit())
-                .lineLimit(1)
+            Text("Diag(:9097): \(udp.diagPacketsSent)")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(diagUplinkEnabled ? Color.cyan : Color.secondary)
+            Text("Errors: \(udp.sendErrors)")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(udp.sendErrors > 0 ? Color.orange : Color.secondary)
+            if let err = udp.lastError {
+                Text(err)
+                    .font(.caption2)
+                    .foregroundStyle(Color.orange)
+            }
         }
-    }
-
-    private func stateColor(_ state: OculomotorState) -> Color {
-        switch state {
-        case .fixation: return Color.green
-        case .saccade: return Color.cyan
-        case .blinkLatch: return Color.purple
-        }
-    }
-
-    private func flagsSummary(_ flags: TrackingStatusFlags) -> String {
-        var parts: [String] = []
-        if flags.contains(.faceValid) { parts.append("FACE") }
-        if flags.contains(.eyesValid) { parts.append("EYES") }
-        if flags.contains(.occluded) { parts.append("OCC") }
-        return parts.isEmpty ? "NONE" : parts.joined(separator: "+")
     }
 }
 

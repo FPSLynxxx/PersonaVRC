@@ -273,8 +273,9 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
             }
         }
 
-        // Emit throttled UI snapshot at ~7.5 Hz (every 12th 90 Hz tick) so SwiftUI & RealityView stay 90 fps smooth!
-        if synthTickCount % 12 == 0 {
+        // Emit throttled UI snapshot at ~5 Hz (every 18th 90 Hz tick) into isolated LiveTelemetryStore
+        // so SwiftUI hover effects, buttons & TextFields have ZERO AttributeGraph churn!
+        if synthTickCount % 18 == 0 {
             let headInfo = headPoseLock.withLock { $0 }
             let snap = UITelemetrySnapshot(
                 capture: captureEngine.currentDiagnostics(),
@@ -522,7 +523,16 @@ private struct PersistedUISettings: Codable {
     }
 }
 
-/// Main-actor UI state bridge observing the 7.5 Hz snapshots from `TrackingPipelineRuntime`.
+/// Isolated 5 Hz live telemetry store so frequent HUD metric updates NEVER force SwiftUI
+/// to re-evaluate the 25+ spatial hover buttons, ScrollView, or TextFields in `DashboardView`!
+@MainActor
+public final class LiveTelemetryStore: ObservableObject {
+    @Published public var telemetry = UITelemetrySnapshot()
+    @Published public var previewImage: CGImage? = nil
+    public init() {}
+}
+
+/// Main-actor UI control state bridge (only publishes on user button taps / wizard ticks — 0 Hz churn when idle!).
 @MainActor
 public final class TrackingCoordinator: ObservableObject {
     @Published public var trackingEnabled: Bool = false
@@ -559,8 +569,8 @@ public final class TrackingCoordinator: ObservableObject {
     @Published public var hasGazeCalibration: Bool = false
     @Published public var immersiveProbeOpen: Bool = false
 
-    @Published public var telemetry = UITelemetrySnapshot()
-    @Published public var previewImage: CGImage? = nil
+    public let live = LiveTelemetryStore()
+    public var telemetry: UITelemetrySnapshot { live.telemetry }
 
     private let runtime = TrackingPipelineRuntime()
     private var wizardTimerTask: Task<Void, Never>? = nil
@@ -596,7 +606,7 @@ public final class TrackingCoordinator: ObservableObject {
 
         runtime.captureEngine.onPreviewImage = { [weak self] cgImage in
             Task { @MainActor [weak self] in
-                self?.previewImage = cgImage
+                self?.live.previewImage = cgImage
             }
         }
         runtime.captureEngine.onCalibrationStepCompleted = { [weak self] completed in
@@ -643,7 +653,7 @@ public final class TrackingCoordinator: ObservableObject {
         }
         runtime.onTelemetrySnapshot = { [weak self] snap in
             Task { @MainActor [weak self] in
-                self?.telemetry = snap
+                self?.live.telemetry = snap
             }
         }
         runtime.start90HzLoop()
@@ -653,7 +663,7 @@ public final class TrackingCoordinator: ObservableObject {
         }
         Task {
             let audit = await runtime.aneTracker.loadAndAudit()
-            self.telemetry.aneAudit = audit
+            self.live.telemetry.aneAudit = audit
         }
     }
 
@@ -702,7 +712,7 @@ public final class TrackingCoordinator: ObservableObject {
             runtime.captureEngine.start()
         } else {
             runtime.captureEngine.stop()
-            previewImage = nil
+            live.previewImage = nil
         }
     }
 
@@ -733,7 +743,7 @@ public final class TrackingCoordinator: ObservableObject {
         runtime.captureEngine.setEyeGain(eyeGain)
         runtime.captureEngine.setSymmetryAssist(symmetryAssist)
         if !previewEnabled {
-            previewImage = nil
+            live.previewImage = nil
         }
         saveSettings()
     }

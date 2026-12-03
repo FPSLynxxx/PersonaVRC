@@ -86,6 +86,8 @@ public struct CaptureDiagnostics: Sendable {
     public var isInterrupted: Bool = false
     public var interruptionReason: String = "None"
     public var lastError: String? = nil
+    public var isCustomCalibrated: Bool = false
+    public var gazeCalibrated: Bool = false
     public var visionMs: Double = 0
     public var probeMs: Double = 0
     public var loopATotalMs: Double = 0
@@ -177,9 +179,14 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         }
     }
 
+    private struct EyePupilMedianPair {
+        var x = Median3()
+        var y = Median3()
+    }
+
     private struct LandmarkMedianBank {
-        var pupilXR = Median3(), pupilYR = Median3()
-        var pupilXL = Median3(), pupilYL = Median3()
+        var rightPupil = EyePupilMedianPair()
+        var leftPupil = EyePupilMedianPair()
         var mouthW = Median3(), halfR = Median3(), halfL = Median3()
         var outerH = Median3(), innerH = Median3()
         var cornerR = Median3(), cornerL = Median3()
@@ -218,6 +225,12 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         self.aneTracker = aneTracker
         super.init()
         self.cropPixelBuffer = Self.makeCropPixelBuffer(width: 224, height: 224)
+        let initCal = profile.isCustomCalibrated
+        let initGaze = profile.gazeCalibrated
+        diagLock.withLock {
+            $0.isCustomCalibrated = initCal
+            $0.gazeCalibrated = initGaze
+        }
         registerSessionNotifications()
     }
 
@@ -345,6 +358,10 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
 
     public func resetCalibrationToDefaults() {
         FaceCalibrationProfile.clearSaved()
+        diagLock.withLock {
+            $0.isCustomCalibrated = false
+            $0.gazeCalibrated = false
+        }
         configLock.withLock {
             $0.resetProfileRequested = true
             $0.activeCalibrationStep = nil
@@ -353,11 +370,11 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
     }
 
     public func isProfileCustomCalibrated() -> Bool {
-        profile.isCustomCalibrated
+        diagLock.withLock { $0.isCustomCalibrated }
     }
 
     public func isProfileGazeCalibrated() -> Bool {
-        profile.gazeCalibrated
+        diagLock.withLock { $0.gazeCalibrated }
     }
 
     public func currentDiagnostics() -> CaptureDiagnostics {
@@ -767,12 +784,12 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
 
         // Analyze eyes with per-eye [closedEAR, openEAR], per-eye neutral pupil X/Y,
         // per-eye 4-direction extreme gaze multipliers + Up/Down->X & L/R->Y cross-axis decoupling +
-        // 3-frame spike-rejecting median filter + center fixation micro-deadzone + EAR decoupling!
+        // 3-frame spike-rejecting median filter (via local stack copy -> zero Swift exclusivity conflicts!)
+        var rPupilFilter = medianBank.rightPupil
         var rightEyeMetrics = analyzeEyeIOD(
             contour: rEyeU,
             pupil: rPupilU,
-            pupilXFilter: &medianBank.pupilXR,
-            pupilYFilter: &medianBank.pupilYR,
+            pupilFilter: &rPupilFilter,
             openEAR: profile.openEARRight,
             closedEAR: profile.closedEARRight,
             basePupilRelX: profile.pupilRelXRight,
@@ -792,11 +809,13 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             browLowerer: prevBrowLowerR,
             eyeGain: eyeGain
         )
+        medianBank.rightPupil = rPupilFilter
+
+        var lPupilFilter = medianBank.leftPupil
         var leftEyeMetrics = analyzeEyeIOD(
             contour: lEyeU,
             pupil: lPupilU,
-            pupilXFilter: &medianBank.pupilXL,
-            pupilYFilter: &medianBank.pupilYL,
+            pupilFilter: &lPupilFilter,
             openEAR: profile.openEARLeft,
             closedEAR: profile.closedEARLeft,
             basePupilRelX: profile.pupilRelXLeft,
@@ -816,6 +835,7 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             browLowerer: prevBrowLowerL,
             eyeGain: eyeGain
         )
+        medianBank.leftPupil = lPupilFilter
 
         // Measure raw mouth/brow/cheek/lip features and run 3-frame spike-rejecting median filter!
         var rawFeatures = measureFaceFeatures(
@@ -1075,8 +1095,7 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
     private func analyzeEyeIOD(
         contour: [CGPoint],
         pupil: [CGPoint],
-        pupilXFilter: inout Median3,
-        pupilYFilter: inout Median3,
+        pupilFilter: inout EyePupilMedianPair,
         openEAR: Float,
         closedEAR: Float,
         basePupilRelX: Float,
@@ -1117,8 +1136,8 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             let rightCorner = contour.max(by: { $0.x < $1.x })!
             let cornerMidY = Float(leftCorner.y + rightCorner.y) * 0.5
 
-            rawPupilRelX = pupilXFilter.filter((Float(p.x) - cx) / (width * 0.42))
-            rawPupilRelY = pupilYFilter.filter((Float(p.y) - cornerMidY) / (width * 0.30))
+            rawPupilRelX = pupilFilter.x.filter((Float(p.x) - cx) / (width * 0.42))
+            rawPupilRelY = pupilFilter.y.filter((Float(p.y) - cornerMidY) / (width * 0.30))
 
             let centeredX = rawPupilRelX - basePupilRelX
             let centeredY = rawPupilRelY - basePupilRelY
@@ -1550,6 +1569,11 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         if remaining == 0 {
             profile.isCustomCalibrated = true
             profile.save()
+            let calGaze = profile.gazeCalibrated
+            diagLock.withLock {
+                $0.isCustomCalibrated = true
+                $0.gazeCalibrated = calGaze
+            }
             onCalibrationStepCompleted?(step)
         }
     }

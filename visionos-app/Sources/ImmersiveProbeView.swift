@@ -75,7 +75,7 @@ public struct ImmersiveProbeView: View {
             }
             Attachment(id: "probe-hud") {
                 ImmersiveProbeHUDCard(
-                    coordinator: coordinator,
+                    live: coordinator.live,
                     anchorMode: anchorMode,
                     onCycleMode: {
                         anchorMode = anchorMode.next()
@@ -321,17 +321,17 @@ private extension TrackingCoordinator {
     }
 }
 
-/// Separate view observing `coordinator` inside the RealityView attachment so the outer
+/// Separate view observing ONLY `live` inside the RealityView attachment so the outer
 /// `RealityView` closure never re-evaluates on telemetry ticks.
 private struct ImmersiveProbeHUDCard: View {
-    @ObservedObject var coordinator: TrackingCoordinator
+    @ObservedObject var live: LiveTelemetryStore
     let anchorMode: PersonaAnchorMode
     let onCycleMode: () -> Void
     let onCalibrateNeutral: () -> Void
     let onExit: () -> Void
 
     var body: some View {
-        let t = coordinator.telemetry
+        let t = live.telemetry
         VStack(spacing: 14) {
             HStack(spacing: 12) {
                 Image(systemName: "visionpro")
@@ -356,7 +356,7 @@ private struct ImmersiveProbeHUDCard: View {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
                         .fill(Color.black.opacity(0.35))
                         .frame(width: 170, height: 128)
-                    if let cg = coordinator.previewImage {
+                    if let cg = live.previewImage {
                         Image(decorative: cg, scale: 1.0)
                             .resizable()
                             .scaledToFill()
