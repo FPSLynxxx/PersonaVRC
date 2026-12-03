@@ -364,9 +364,9 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
 
         let cfg = configLock.withLock { $0 }
 
-        // 1. Zero-Copy Plane-0 Luma Idle Gate (Section 5.1)
+        // 1. Zero-Copy Luma Idle Gate (gates ANE NPU execution only — NEVER freezes live Vision perception!)
         let lumaDelta = computeCenterLumaMeanAbsDiff(pixelBuffer: pixelBuffer)
-        let isStaticFrame = lumaDelta < 0.8
+        let isStaticFrame = lumaDelta < 0.65
         if isStaticFrame {
             if consecutiveStaticFrames == 0 {
                 staticSilenceStartTime = now
@@ -388,35 +388,16 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             }
         }
 
-        // If static gate engaged, keep last snapshot and skip neural execution (near-0 NPU power!)
-        if skipANE {
-            var held = lastPublishedObs
-            held.captureTimestamp = now
-            held.frameIndex = frameCounter
-            held.lumaDelta = lumaDelta
-            held.idleSkipped = true
-            held.aneLatencyMs = 0
-            tripleBuffer.publish(held)
-
-            diagLock.withLock {
-                $0.lumaDelta = lumaDelta
-                $0.idleGateActive = true
-                $0.idleSkippedFrames += 1
-                $0.totalFrames = frameCounter
-            }
-            return
-        }
-
-        // 2. Optional Stateful ANE Core ML Inference Benchmark (Section 4.1)
+        // 2. Optional Stateful ANE Core ML Inference Benchmark (skipped during static idle frames to drop NPU power)
         var aneMs: Double = 0
-        if cfg.runANEBenchmark, let cropPB = cropPixelBuffer {
+        if !skipANE && cfg.runANEBenchmark, let cropPB = cropPixelBuffer {
             if copyCenterCrop224(from: pixelBuffer, to: cropPB, mirror: cfg.mirrorHorizontal) {
                 let (_, ms) = aneTracker.runInference(faceCropBGRA224: cropPB, updateNeutral: updateNeutral)
                 aneMs = ms
             }
         }
 
-        // 3. Live Vision Face Landmarks Perception -> Observation30Hz
+        // 3. Live Vision Face Landmarks Perception -> ALWAYS runs at 30 Hz so expressions/blinks never freeze!
         var obs = extractLiveVisionObservation(
             pixelBuffer: pixelBuffer,
             timestamp: now,
@@ -426,7 +407,7 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             symmetryAssist: cfg.symmetryAssist
         )
         obs.lumaDelta = lumaDelta
-        obs.idleSkipped = false
+        obs.idleSkipped = skipANE
         obs.aneLatencyMs = aneMs
 
         lastPublishedObs = obs
@@ -436,7 +417,8 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         let total = frameCounter
         diagLock.withLock {
             $0.lumaDelta = lumaDelta
-            $0.idleGateActive = false
+            $0.idleGateActive = skipANE
+            if skipANE { $0.idleSkippedFrames += 1 }
             $0.faceDetected = faceDetected
             $0.totalFrames = total
         }
@@ -465,6 +447,8 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
 
         let ptr = baseAddr.assumingMemoryBound(to: UInt8.self)
         let pixelStride = isPlanar ? 1 : 4
+        // For BGRA, byte +1 is Green (~72% of Rec.709 luminance vs Blue's 7%)
+        let channelOffset = isPlanar ? 0 : 1
 
         if previousLumaROI.count != sampleCount || lumaROIWidth != roiW || lumaROIHeight != roiH {
             previousLumaROI = Array(repeating: 0, count: sampleCount)
@@ -474,7 +458,7 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
             for ry in 0..<roiH {
                 let rowOffset = (y0 + ry * 2) * bytesPerRow
                 for rx in 0..<roiW {
-                    previousLumaROI[idx] = ptr[rowOffset + (x0 + rx * 2) * pixelStride]
+                    previousLumaROI[idx] = ptr[rowOffset + (x0 + rx * 2) * pixelStride + channelOffset]
                     idx += 1
                 }
             }
@@ -486,7 +470,7 @@ public final class PersonaCaptureEngine: NSObject, AVCaptureVideoDataOutputSampl
         for ry in 0..<roiH {
             let rowOffset = (y0 + ry * 2) * bytesPerRow
             for rx in 0..<roiW {
-                let cur = ptr[rowOffset + (x0 + rx * 2) * pixelStride]
+                let cur = ptr[rowOffset + (x0 + rx * 2) * pixelStride + channelOffset]
                 let prev = previousLumaROI[idx]
                 sumAbsDiff += abs(Int(cur) - Int(prev))
                 previousLumaROI[idx] = cur

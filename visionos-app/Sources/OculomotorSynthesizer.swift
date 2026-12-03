@@ -63,8 +63,8 @@ public struct AsymmetricOneEuroFilter: Sendable {
     public init(
         attackMinCutoff: Float = 3.5,
         attackBeta: Float = 0.8,
-        releaseMinCutoff: Float = 1.1,
-        releaseBeta: Float = 0.2,
+        releaseMinCutoff: Float = 1.9,
+        releaseBeta: Float = 0.38,
         dCutoff: Float = 1.0,
         deadzone: Float = 0.02
     ) {
@@ -192,8 +192,11 @@ public final class OculomotorSynthesizer {
     }
     private var blinkPhaseR: BlinkPhase = .open
     private var blinkPhaseL: BlinkPhase = .open
+    private var wantClosedR: Bool = false
+    private var wantClosedL: Bool = false
     private var blinkOnsetTimeR: TimeInterval = -10
     private var blinkOnsetTimeL: TimeInterval = -10
+    private var blinkFreezeStartTime: TimeInterval = 0
     private var blinkClearFramesRemaining: Int = 0
     private var isGazeFrozenForBlink: Bool = false
     private var frozenGazeRight = SIMD2<Float>(0, 0) // (yaw, pitch)
@@ -244,6 +247,9 @@ public final class OculomotorSynthesizer {
         prevObsEyeClosedL = 0
         blinkPhaseR = .open
         blinkPhaseL = .open
+        wantClosedR = false
+        wantClosedL = false
+        blinkFreezeStartTime = 0
         blinkClearFramesRemaining = 0
         isGazeFrozenForBlink = false
         oculoState = .fixation
@@ -300,7 +306,14 @@ public final class OculomotorSynthesizer {
             handleFreshCameraFrame(observation, now: now)
         }
 
-        // --- Stage 1: Procedural BlinkLatch Envelope (90 Hz) ---
+        // Safety guard: never allow BlinkLatch gaze freeze to hang > 0.35s on ambiguous mid-blink frames
+        if isGazeFrozenForBlink && (now - blinkFreezeStartTime) > 0.35 && max(latestObs.blinkProbRight, latestObs.blinkProbLeft) < 0.72 {
+            isGazeFrozenForBlink = false
+            blinkClearFramesRemaining = 0
+            oculoState = .fixation
+        }
+
+        // --- Stage 1: Procedural BlinkLatch Envelope (90 Hz, deadlock-proof) ---
         let (lidR, lidL) = advanceBlinkEnvelopes(dt: dt)
 
         // --- Stage 2 & 3: Oculomotor State Machine + 90 Hz VOR Lock ---
@@ -437,11 +450,14 @@ public final class OculomotorSynthesizer {
         prevObsEyeClosedR = obs.rawEyeClosedRight
         prevObsEyeClosedL = obs.rawEyeClosedLeft
 
-        // 1. BlinkLatch Onset Detection (Section 5.2.1) — with unilateral wink isolation!
-        // Only trigger full BlinkLatch gaze rollback on BILATERAL blinks; during a one-eye wink,
-        // drive the winking eyelid cleanly without snapping the other eye shut or freezing live gaze!
+        // 1. BlinkLatch Onset Detection (Section 5.2.1) — deadlock-proof with unilateral wink isolation!
         let blinkTriggerR = blinkLatchEnabled && (obs.blinkProbRight > 0.55 || deltaClosedR > 0.32)
         let blinkTriggerL = blinkLatchEnabled && (obs.blinkProbLeft > 0.55 || deltaClosedL > 0.32)
+        let keepClosedR = blinkLatchEnabled && (obs.blinkProbRight > 0.40 || obs.rawEyeClosedRight > 0.55)
+        let keepClosedL = blinkLatchEnabled && (obs.blinkProbLeft > 0.40 || obs.rawEyeClosedLeft > 0.55)
+        wantClosedR = blinkTriggerR || keepClosedR
+        wantClosedL = blinkTriggerL || keepClosedL
+
         let bilateralBlink = blinkTriggerR && blinkTriggerL
         let anyBlinkTrigger = blinkTriggerR || blinkTriggerL
         let maxBlinkProb = max(obs.blinkProbRight, obs.blinkProbLeft)
@@ -459,8 +475,9 @@ public final class OculomotorSynthesizer {
                 frozenGazeRight = SIMD2<Float>(yr, pr)
                 frozenGazeLeft = SIMD2<Float>(yl, pl)
                 isGazeFrozenForBlink = true
+                blinkFreezeStartTime = now
             }
-            blinkClearFramesRemaining = 2
+            blinkClearFramesRemaining = 1
 
             if case .open = blinkPhaseR {
                 blinkOnsetTimeR = now
@@ -470,44 +487,29 @@ public final class OculomotorSynthesizer {
                 blinkOnsetTimeL = now
                 blinkPhaseL = .closing(elapsed: 0, startVal: 0)
             }
-            // Synchronize left & right phase on bilateral blink
             if case .closing(let eR, _) = blinkPhaseR, case .closing(let eL, _) = blinkPhaseL {
                 let synced = max(eR, eL)
                 blinkPhaseR = .closing(elapsed: synced, startVal: 0)
                 blinkPhaseL = .closing(elapsed: synced, startVal: 0)
             }
             return
-        } else if anyBlinkTrigger {
+        }
+
+        if anyBlinkTrigger {
             // Unilateral wink: drive ONLY the winking eye's procedural lid without locking gaze or the other eye!
-            if blinkTriggerR {
-                if case .open = blinkPhaseR {
-                    blinkOnsetTimeR = now
-                    blinkPhaseR = .closing(elapsed: 0, startVal: 0)
-                }
-            } else if case .holdingClosed = blinkPhaseR {
-                blinkPhaseR = .opening(elapsed: 0, startVal: 1)
+            if blinkTriggerR, case .open = blinkPhaseR {
+                blinkOnsetTimeR = now
+                blinkPhaseR = .closing(elapsed: 0, startVal: 0)
             }
-            if blinkTriggerL {
-                if case .open = blinkPhaseL {
-                    blinkOnsetTimeL = now
-                    blinkPhaseL = .closing(elapsed: 0, startVal: 0)
-                }
-            } else if case .holdingClosed = blinkPhaseL {
-                blinkPhaseL = .opening(elapsed: 0, startVal: 1)
-            }
-        } else {
-            // Neither eye triggering -> smoothly open any held unilateral wink
-            if !isGazeFrozenForBlink {
-                if case .holdingClosed = blinkPhaseR { blinkPhaseR = .opening(elapsed: 0, startVal: 1) }
-                if case .holdingClosed = blinkPhaseL { blinkPhaseL = .opening(elapsed: 0, startVal: 1) }
+            if blinkTriggerL, case .open = blinkPhaseL {
+                blinkOnsetTimeL = now
+                blinkPhaseL = .closing(elapsed: 0, startVal: 0)
             }
         }
 
-        // Release BlinkLatch 2 frames after blinkProb < 0.30
+        // Release BlinkLatch cleanly once blinkProb drops below 0.44 (no deadzone gap!)
         if isGazeFrozenForBlink {
-            if maxBlinkProb < 0.30 {
-                if case .holdingClosed = blinkPhaseR { blinkPhaseR = .opening(elapsed: 0, startVal: 1) }
-                if case .holdingClosed = blinkPhaseL { blinkPhaseL = .opening(elapsed: 0, startVal: 1) }
+            if maxBlinkProb < 0.44 {
                 if blinkClearFramesRemaining > 0 {
                     blinkClearFramesRemaining -= 1
                 }
@@ -516,7 +518,9 @@ public final class OculomotorSynthesizer {
                     oculoState = .fixation
                 }
             }
-            return
+            if isGazeFrozenForBlink {
+                return
+            }
         }
 
         // 2. Solve conjugate target gaze from fresh 30 Hz observation
@@ -559,12 +563,12 @@ public final class OculomotorSynthesizer {
     }
 
     private func advanceBlinkEnvelopes(dt: Float) -> (Float, Float) {
-        let r = stepOneLid(&blinkPhaseR, dt: dt)
-        let l = stepOneLid(&blinkPhaseL, dt: dt)
+        let r = stepOneLid(&blinkPhaseR, wantClosed: wantClosedR, dt: dt)
+        let l = stepOneLid(&blinkPhaseL, wantClosed: wantClosedL, dt: dt)
         return (r, l)
     }
 
-    private func stepOneLid(_ phase: inout BlinkPhase, dt: Float) -> Float {
+    private func stepOneLid(_ phase: inout BlinkPhase, wantClosed: Bool, dt: Float) -> Float {
         switch phase {
         case .open:
             return 0.0
@@ -573,14 +577,23 @@ public final class OculomotorSynthesizer {
             let t = min(1.0, next / 0.045) // 45 ms cubic snap shut
             let val = startVal + (1.0 - startVal) * (t * t * t)
             if t >= 1.0 {
-                phase = .holdingClosed
+                // Deadlock-proof: if eye already started opening during the 45 ms close, open immediately!
+                phase = wantClosed ? .holdingClosed : .opening(elapsed: 0, startVal: 1.0)
                 return 1.0
             }
             phase = .closing(elapsed: next, startVal: startVal)
             return val
         case .holdingClosed:
+            if !wantClosed {
+                phase = .opening(elapsed: 0, startVal: 1.0)
+            }
             return 1.0
         case .opening(let elapsed, let startVal):
+            if wantClosed {
+                let currentVal = startVal * (1.0 - min(1.0, elapsed / 0.085))
+                phase = .closing(elapsed: 0, startVal: currentVal)
+                return currentVal
+            }
             let next = elapsed + dt
             let t = min(1.0, next / 0.085) // 85 ms smoothstep open
             let smooth = t * t * (3.0 - 2.0 * t)
