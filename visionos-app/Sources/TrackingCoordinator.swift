@@ -41,10 +41,8 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
     private let synthQueue = DispatchQueue(label: "com.picode.avp.ft.synth90", qos: .userInteractive)
     private var synthTimer: DispatchSourceTimer?
 
-    private let arkitSession = ARKitSession()
-    private let worldTracking = WorldTrackingProvider()
     private let headPoseLock = OSAllocatedUnfairLock(
-        initialState: (active: false, yawDeg: Float(0), pitchDeg: Float(0), transform: matrix_identity_float4x4)
+        initialState: (active: false, yawDeg: Float(0), pitchDeg: Float(0), transform: matrix_identity_float4x4, provider: nil as WorldTrackingProvider?)
     )
 
     private struct SynthConfig {
@@ -131,22 +129,20 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
         tripleBuffer.publish(obs)
     }
 
-    public func startWorldTracking() async {
+    public func attachWorldTracking(_ provider: WorldTrackingProvider) {
         synthConfigLock.withLock { $0.immersiveOpen = true }
-        guard WorldTrackingProvider.isSupported else { return }
-        do {
-            try await arkitSession.run([worldTracking])
-            headPoseLock.withLock { $0.active = true }
-        } catch {
-            headPoseLock.withLock { $0.active = false }
+        headPoseLock.withLock {
+            $0.provider = provider
+            $0.active = true
         }
     }
 
-    public func stopWorldTracking() {
+    public func detachWorldTracking() {
         synthConfigLock.withLock { $0.immersiveOpen = false }
-        headPoseLock.withLock { $0.active = false }
-        // visionOS 2.0 SDK: ARKitSession.stop() is synchronous
-        arkitSession.stop()
+        headPoseLock.withLock {
+            $0.active = false
+            $0.provider = nil
+        }
     }
 
     private func run90HzTick() {
@@ -166,9 +162,9 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
 
         var headYaw: Float? = nil
         var headPitch: Float? = nil
-        let headActive = headPoseLock.withLock { $0.active }
-        if headActive, worldTracking.state == .running,
-           let anchor = worldTracking.queryDeviceAnchor(atTimestamp: now) {
+        let activeProvider: WorldTrackingProvider? = headPoseLock.withLock { $0.active ? $0.provider : nil }
+        if let provider = activeProvider, provider.state == .running,
+           let anchor = provider.queryDeviceAnchor(atTimestamp: now) {
             let m = anchor.originFromAnchorTransform
             let fwd = SIMD3<Float>(-m.columns.2.x, -m.columns.2.y, -m.columns.2.z)
             let horizLen = max(0.001, hypot(fwd.x, fwd.z))
@@ -404,13 +400,13 @@ public final class TrackingCoordinator: ObservableObject {
         runtime.injectManualBlink()
     }
 
-    public func startWorldTrackingForImmersive() async {
+    public func attachWorldTrackingForImmersive(_ provider: WorldTrackingProvider) {
         immersiveProbeOpen = true
-        await runtime.startWorldTracking()
+        runtime.attachWorldTracking(provider)
     }
 
-    public func stopWorldTrackingForImmersive() {
+    public func detachWorldTrackingForImmersive() {
         immersiveProbeOpen = false
-        runtime.stopWorldTracking()
+        runtime.detachWorldTracking()
     }
 }

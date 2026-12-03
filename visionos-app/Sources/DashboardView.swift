@@ -484,12 +484,9 @@ public struct DashboardView: View {
                     Task {
                         if coordinator.immersiveProbeOpen {
                             await dismissImmersiveSpace()
-                            coordinator.stopWorldTrackingForImmersive()
+                            coordinator.detachWorldTrackingForImmersive()
                         } else {
-                            let res = await openImmersiveSpace(id: "ImmersiveProbe")
-                            if case .opened = res {
-                                await coordinator.startWorldTrackingForImmersive()
-                            }
+                            let _ = await openImmersiveSpace(id: "ImmersiveProbe")
                         }
                     }
                 } label: {

@@ -1,3 +1,4 @@
+import ARKit
 import AVKit
 import RealityKit
 import SwiftUI
@@ -6,6 +7,9 @@ import simd
 /// Lightweight RealityKit ImmersiveSpace probe with ALVR's head-tracked `.cameraAnchor(isActive: true)`
 /// workaround so the Persona virtual camera stays locked to the user's face at 0 lag in 360° inside
 /// an `ImmersiveSpace` alongside 90 Hz `WorldTrackingProvider` VOR head-lock.
+///
+/// Owns a fresh `ARKitSession` + `WorldTrackingProvider` per ImmersiveSpace lifecycle (never reused
+/// after `stop()`, matching Apple visionOS 2.0 requirements).
 public struct ImmersiveProbeView: View {
     let coordinator: TrackingCoordinator
     @Environment(\.dismissImmersiveSpace) private var dismissImmersiveSpace
@@ -46,14 +50,48 @@ public struct ImmersiveProbeView: View {
                 ImmersiveProbeHUDCard(coordinator: coordinator) {
                     Task {
                         await dismissImmersiveSpace()
-                        coordinator.stopWorldTrackingForImmersive()
                     }
                 }
             }
         }
+        .task {
+            await runFreshWorldTrackingSession()
+        }
         .onDisappear {
             anchorDriver.detach()
-            coordinator.stopWorldTrackingForImmersive()
+            coordinator.detachWorldTrackingForImmersive()
+        }
+    }
+
+    /// Creates a brand-new `ARKitSession` + `WorldTrackingProvider` inside the active `ImmersiveSpace`
+    /// on `@MainActor`, preventing `ARKitCore` stopped-provider `SIGABRT` exceptions.
+    @MainActor
+    private func runFreshWorldTrackingSession() async {
+        coordinator.immersiveProbeOpen = true
+        guard WorldTrackingProvider.isSupported else { return }
+
+        // Allow ImmersiveSpace transition to settle cleanly before starting ARKitSession
+        try? await Task.sleep(for: .milliseconds(150))
+        guard !Task.isCancelled else { return }
+
+        let session = ARKitSession()
+        let provider = WorldTrackingProvider()
+        do {
+            try await session.run([provider])
+        } catch {
+            return
+        }
+
+        coordinator.attachWorldTrackingForImmersive(provider)
+        defer {
+            coordinator.detachWorldTrackingForImmersive()
+            // visionOS 2.0 SDK: ARKitSession.stop() is synchronous
+            session.stop()
+        }
+
+        // Keep session alive until ImmersiveSpace is dismissed and this `.task` is cancelled
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(250))
         }
     }
 }
@@ -74,11 +112,9 @@ private final class PersonaAnchorDriver {
             if let m = coordinator.latestHeadTransform() {
                 let headPos = SIMD3<Float>(m.columns.3.x, m.columns.3.y, m.columns.3.z)
                 let backVec = SIMD3<Float>(m.columns.2.x, m.columns.2.y, m.columns.2.z)
-                // Place 1 m directly in front of the user's face (-Z column)
                 ent.position = headPos - backVec
                 ent.orientation = simd_quatf(m)
 
-                // 2-tick toggle forces visionOS to re-snap the virtual Persona camera with zero lag
                 ent.isEnabled = self.flipperState
                 self.flipperIdx += 1
                 if self.flipperIdx % 2 == 0 {

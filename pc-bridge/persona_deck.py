@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """
-PersonaVRC Replay Deck — Simple Record, Replay, Skim & Loop GUI for VRCFT Debugging.
+PersonaVRC Replay Deck — Simple Live Monitor, Record, Replay, Skim & Loop GUI for VRCFT.
 
 Zero third-party dependencies (pure Python standard library tkinter + socket).
-Streams 108-byte Unified Expressions packets directly into PersonaVRC.VRCFT.dll (127.0.0.1:9095)
-so you can record Vision Pro tracking, pause, skim any frame live onto your VRChat avatar,
-set loop bounds, and replay at any speed.
+- Always listens live on UDP `Listen Port` (default 9096) so incoming Vision Pro packets
+  animate the preview immediately and optionally pass straight through to VRCFT (127.0.0.1:9095).
+- Click `Record` to capture live frames, `Stop Rec` to finish, then drag the Skim slider,
+  step single frames, or click `Replay` with `Loop` ON to drive VRCFT deterministically.
 """
 
 from __future__ import annotations
 
 import os
 import socket
-import struct
 import sys
 import threading
 import time
@@ -49,10 +49,10 @@ YELLOW = "#e0af68"
 class PersonaDeckApp:
     def __init__(self, root: tk.Tk, initial_file: str = ""):
         self.root = root
-        self.root.title("PersonaVRC Deck — Record / Replay / Skim / Loop")
+        self.root.title("PersonaVRC Deck — Live / Record / Replay / Skim / Loop")
         self.root.configure(bg=BG)
-        self.root.geometry("760x450")
-        self.root.minsize(700, 420)
+        self.root.geometry("780x480")
+        self.root.minsize(720, 440)
 
         self.frames: list[RecordedFrame] = []
         self.current_index: int = 0
@@ -67,20 +67,34 @@ class PersonaDeckApp:
 
         self.tx_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.tx_seq: int = 1
-        self._stop_event = threading.Event()
-        self._rec_thread: threading.Thread | None = None
-        self._play_thread: threading.Thread | None = None
+
         self._lock = threading.Lock()
         self._scrubbing = False
-        self._rec_file_path = ""
-        self._rec_count = 0
+        self._closed = False
+
+        # Always-on live UDP receiver state
+        self._rx_stop = threading.Event()
+        self._rx_thread: threading.Thread | None = None
+        self._bound_port: int | None = None
+        self._rx_error: str = ""
+        self._rx_total_packets: int = 0
+        self._rx_last_time: float = 0.0
+        self._rx_last_sender: str = ""
+        self._rx_hz: float = 0.0
+        self._rec_start_mono: float | None = None
+
+        # Replay worker state
+        self._play_stop = threading.Event()
+        self._play_thread: threading.Thread | None = None
+
+        # Live preview state
         self._last_payload = bytes(PAYLOAD_SIZE)
         self._last_flags = 0
 
         self._build_ui()
         self._bind_shortcuts()
 
-        # Load initial capture or default demo_10s.pvrc if present
+        # Preload demo_10s.pvrc if present
         default_demo = os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
             "captures",
@@ -95,15 +109,18 @@ class PersonaDeckApp:
             self.frames = generate_synthetic_frames(duration_sec=10.0, fps=90.0)
             self._after_clip_loaded("Synthetic 10s Demo (in-memory)")
 
+        # Start always-on UDP listener immediately!
+        self.restart_listener()
+
         self._ui_tick()
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     # ------------------------------------------------------------------ UI
 
     def _build_ui(self) -> None:
-        pad = {"padx": 14, "pady": 8}
+        pad = {"padx": 14, "pady": 6}
 
-        # Header + Target Row
+        # Header
         top = tk.Frame(self.root, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
         top.pack(fill="x", **pad)
 
@@ -126,27 +143,41 @@ class PersonaDeckApp:
             bg=BORDER, fg=PURPLE, relief="flat", padx=10, pady=4, cursor="hand2"
         ).pack(side="right", padx=4, pady=8)
 
-        # Network config bar
+        # Network bar
         net = tk.Frame(self.root, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
         net.pack(fill="x", padx=14, pady=4)
 
-        tk.Label(net, text="VRCFT Target:", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(12, 4), pady=8)
-        tk.Entry(net, textvariable=self.target_host, width=13, bg=BG, fg=FG, insertbackground=FG, relief="flat").pack(side="left", padx=2)
-        tk.Label(net, text=":", bg=CARD, fg=MUTED).pack(side="left")
-        tk.Entry(net, textvariable=self.target_port, width=6, bg=BG, fg=FG, insertbackground=FG, relief="flat").pack(side="left", padx=(2, 16))
+        tk.Label(net, text="Listen UDP:", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(12, 4), pady=8)
+        tk.Entry(net, textvariable=self.listen_port, width=6, bg=BG, fg=CYAN, insertbackground=FG, relief="flat").pack(side="left", padx=2)
+        tk.Button(
+            net, text="Bind", command=self.restart_listener,
+            bg=BORDER, fg=FG, font=("Segoe UI", 8, "bold"), relief="flat", padx=8, pady=2, cursor="hand2"
+        ).pack(side="left", padx=(4, 14))
 
-        tk.Label(net, text="Record Port:", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(4, 4))
-        tk.Entry(net, textvariable=self.listen_port, width=6, bg=BG, fg=FG, insertbackground=FG, relief="flat").pack(side="left", padx=2)
+        tk.Label(net, text="VRCFT Out:", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="left", padx=(0, 4))
+        tk.Entry(net, textvariable=self.target_host, width=12, bg=BG, fg=FG, insertbackground=FG, relief="flat").pack(side="left", padx=2)
+        tk.Label(net, text=":", bg=CARD, fg=MUTED).pack(side="left")
+        tk.Entry(net, textvariable=self.target_port, width=6, bg=BG, fg=FG, insertbackground=FG, relief="flat").pack(side="left", padx=(2, 10))
 
         tk.Checkbutton(
-            net, text="Live Pass-Through", variable=self.pass_through,
+            net, text="Pass-Through", variable=self.pass_through,
             bg=CARD, fg=FG, selectcolor=BG, activebackground=CARD, activeforeground=FG
-        ).pack(side="left", padx=14)
+        ).pack(side="left", padx=6)
 
-        self.status_badge = tk.Label(net, text="IDLE", bg=BORDER, fg=FG, font=("Consolas", 9, "bold"), padx=10, pady=3)
+        self.status_badge = tk.Label(net, text="LISTENING", bg=BORDER, fg=FG, font=("Consolas", 9, "bold"), padx=10, pady=3)
         self.status_badge.pack(side="right", padx=12)
 
-        # Live Mini Preview Canvas (Eyes + Expression Bars)
+        # Live RX Telemetry Strip
+        rx_bar = tk.Frame(self.root, bg=BG)
+        rx_bar.pack(fill="x", padx=16, pady=(2, 0))
+        self.rx_label = tk.Label(
+            rx_bar,
+            text="RX: waiting for Vision Pro on UDP :9096  (set Port = 9096 Deck + Stream 90 Hz on headset)",
+            bg=BG, fg=MUTED, font=("Consolas", 9)
+        )
+        self.rx_label.pack(side="left")
+
+        # Live Preview Canvas
         preview = tk.Frame(self.root, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
         preview.pack(fill="both", expand=True, **pad)
 
@@ -161,11 +192,10 @@ class PersonaDeckApp:
         time_row.pack(fill="x", padx=12, pady=(8, 0))
         self.time_label = tk.Label(time_row, text="0.00s / 0.00s  (Frame 0 / 0)", bg=CARD, fg=CYAN, font=("Consolas", 10))
         self.time_label.pack(side="left")
-        self.hint_label = tk.Label(
+        tk.Label(
             time_row, text="Drag slider to skim live into VRCFT  |  Space: Play/Pause  |  ←/→: Step",
             bg=CARD, fg=MUTED, font=("Segoe UI", 8)
-        )
-        self.hint_label.pack(side="right")
+        ).pack(side="right")
 
         self.slider = tk.Scale(
             skim_box, from_=0, to=0, orient="horizontal", showvalue=False,
@@ -176,7 +206,7 @@ class PersonaDeckApp:
         self.slider.bind("<ButtonPress-1>", self._on_scrub_start)
         self.slider.bind("<ButtonRelease-1>", self._on_scrub_end)
 
-        # Transport Controls: Record / Play-Pause / Step / Loop / Speed
+        # Transport Controls
         ctrl = tk.Frame(self.root, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
         ctrl.pack(fill="x", **pad)
 
@@ -210,7 +240,6 @@ class PersonaDeckApp:
             font=("Segoe UI", 10, "bold")
         ).pack(side="left", padx=14)
 
-        # Speed buttons
         tk.Label(ctrl, text="Speed:", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="right", padx=(8, 4))
         for spd in (2.0, 1.0, 0.5, 0.25):
             tk.Radiobutton(
@@ -224,7 +253,103 @@ class PersonaDeckApp:
         self.root.bind("<Left>", lambda _e: self.step_frame(-1))
         self.root.bind("<Right>", lambda _e: self.step_frame(1))
 
-    # ------------------------------------------------------------------ Actions
+    # ------------------------------------------------------------------ Always-On UDP Receiver
+
+    def restart_listener(self) -> None:
+        self._stop_listener()
+        try:
+            port = int(self.listen_port.get().strip())
+        except ValueError:
+            port = 9096
+            self.listen_port.set("9096")
+
+        self._rx_stop.clear()
+        self._rx_error = ""
+        self._rx_thread = threading.Thread(target=self._rx_worker, args=(port,), daemon=True)
+        self._rx_thread.start()
+
+    def _stop_listener(self) -> None:
+        self._rx_stop.set()
+        if self._rx_thread and self._rx_thread.is_alive():
+            self._rx_thread.join(timeout=0.4)
+        self._rx_thread = None
+        self._bound_port = None
+
+    def _rx_worker(self, port: int) -> None:
+        rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            rx.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        try:
+            rx.bind(("0.0.0.0", port))
+        except OSError as exc:
+            self._rx_error = f"Port {port} busy ({exc}). Use 9096 while VRCFT owns 9095."
+            rx.close()
+            return
+
+        self._bound_port = port
+        self._rx_error = ""
+        rx.settimeout(0.10)
+
+        last_seq: int | None = None
+        win_start = time.monotonic()
+        win_count = 0
+
+        try:
+            while not self._rx_stop.is_set() and not self._closed:
+                try:
+                    data, addr = rx.recvfrom(512)
+                except socket.timeout:
+                    if time.monotonic() - self._rx_last_time > 1.0:
+                        self._rx_hz = 0.0
+                    continue
+
+                if len(data) != PACKET_SIZE:
+                    continue
+
+                seq, flags, payload = unpack_108_packet(data)
+                if seq == 0:
+                    # Ignore zero-seq Local Network permission probe packet
+                    continue
+                if not is_newer_sequence(seq, last_seq):
+                    # Handle headset app restart where seq resets back to 1
+                    if seq < 20 and (last_seq is not None and last_seq > 50):
+                        last_seq = seq
+                    else:
+                        continue
+                else:
+                    last_seq = seq
+
+                now = time.monotonic()
+                self._rx_total_packets += 1
+                self._rx_last_time = now
+                self._rx_last_sender = f"{addr[0]}:{addr[1]}"
+
+                win_count += 1
+                elapsed = now - win_start
+                if elapsed >= 0.5:
+                    self._rx_hz = win_count / elapsed
+                    win_count = 0
+                    win_start = now
+
+                # Update live preview & pass through whenever not actively replaying a clip
+                if not self.is_playing:
+                    self._last_flags = flags
+                    self._last_payload = payload
+                    if self.pass_through.get():
+                        target = self._target_endpoint()
+                        if target[1] != port:
+                            self._send_packet(data)
+
+                if self.is_recording:
+                    if self._rec_start_mono is None:
+                        self._rec_start_mono = now
+                    rel = now - self._rec_start_mono
+                    with self._lock:
+                        self.frames.append(RecordedFrame(rel_time=rel, packet_108=data))
+        finally:
+            rx.close()
+
+    # ------------------------------------------------------------------ Helpers & File Ops
 
     def _target_endpoint(self) -> tuple[str, int]:
         host = self.target_host.get().strip() or "127.0.0.1"
@@ -295,7 +420,7 @@ class PersonaDeckApp:
         self.frames = generate_synthetic_frames(duration_sec=10.0, fps=90.0)
         self._after_clip_loaded("Synthetic 10s Demo")
 
-    # ------------------------------------------------------------------ Record
+    # ------------------------------------------------------------------ Record Toggle
 
     def toggle_record(self) -> None:
         if self.is_recording:
@@ -305,87 +430,23 @@ class PersonaDeckApp:
 
     def start_record(self) -> None:
         self.stop_play()
-        try:
-            port = int(self.listen_port.get().strip())
-        except ValueError:
-            port = 9095
-
+        if self._bound_port is None:
+            self.restart_listener()
+        with self._lock:
+            self.frames = []
+        self._rec_start_mono = None
         self.is_recording = True
-        self._stop_event.clear()
-        self.frames = []
-        self._rec_count = 0
         self.rec_btn.configure(text="■ Stop Rec", bg=YELLOW)
-        self.status_badge.configure(text=f"REC :{port}", bg=RED, fg="#15161e")
-
-        self._rec_thread = threading.Thread(target=self._record_worker, args=(port,), daemon=True)
-        self._rec_thread.start()
 
     def stop_record(self) -> None:
         if not self.is_recording:
             return
         self.is_recording = False
-        self._stop_event.set()
-        if self._rec_thread and self._rec_thread.is_alive():
-            self._rec_thread.join(timeout=0.5)
         self.rec_btn.configure(text="● Record", bg=RED)
-        self.status_badge.configure(text="IDLE", bg=BORDER, fg=FG)
         with self._lock:
             n = len(self.frames)
         if n > 0:
             self._after_clip_loaded("Live Recording")
-
-    def _record_worker(self, port: int) -> None:
-        rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-            # Windows: fail loudly if VRCFT already owns this port instead of silently receiving 0 packets
-            rx.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        try:
-            rx.bind(("0.0.0.0", port))
-        except OSError as exc:
-            self.root.after(0, lambda: messagebox.showerror(
-                "Port Already In Use",
-                f"UDP port {port} is already owned by another app (e.g. VRCFaceTracking).\n\n"
-                "Set Record Port to 9096, enable Live Pass-Through -> 127.0.0.1:9095, "
-                "and set Port = 9096 in PersonaVRC on Vision Pro.",
-            ))
-            self.root.after(0, self.stop_record)
-            rx.close()
-            return
-
-        rx.settimeout(0.10)
-        start_mono: float | None = None
-        last_seq: int | None = None
-
-        try:
-            while not self._stop_event.is_set() and self.is_recording:
-                try:
-                    data, _ = rx.recvfrom(256)
-                except socket.timeout:
-                    continue
-                if len(data) != PACKET_SIZE:
-                    continue
-                seq, flags, payload = unpack_108_packet(data)
-                if not is_newer_sequence(seq, last_seq):
-                    continue
-                last_seq = seq
-
-                now = time.monotonic()
-                if start_mono is None:
-                    start_mono = now
-                rel = now - start_mono
-
-                with self._lock:
-                    self.frames.append(RecordedFrame(rel_time=rel, packet_108=data))
-                    self._rec_count = len(self.frames)
-                self._last_flags = flags
-                self._last_payload = payload
-
-                if self.pass_through.get():
-                    target = self._target_endpoint()
-                    if target[1] != port:
-                        self._send_packet(data)
-        finally:
-            rx.close()
 
     # ------------------------------------------------------------------ Replay & Skim
 
@@ -404,10 +465,8 @@ class PersonaDeckApp:
             self.current_index = 0
 
         self.is_playing = True
-        self._stop_event.clear()
+        self._play_stop.clear()
         self.play_btn.configure(text="❚❚ Pause", bg=YELLOW)
-        self.status_badge.configure(text="PLAYING", bg=GREEN, fg="#15161e")
-
         self._play_thread = threading.Thread(target=self._play_worker, daemon=True)
         self._play_thread.start()
 
@@ -415,14 +474,13 @@ class PersonaDeckApp:
         if not self.is_playing:
             return
         self.is_playing = False
-        self._stop_event.set()
+        self._play_stop.set()
         if self._play_thread and self._play_thread.is_alive():
             self._play_thread.join(timeout=0.5)
         self.play_btn.configure(text="▶ Replay", bg=GREEN)
-        self.status_badge.configure(text="PAUSED", bg=BORDER, fg=FG)
 
     def _play_worker(self) -> None:
-        while not self._stop_event.is_set() and self.is_playing:
+        while not self._play_stop.is_set() and self.is_playing:
             with self._lock:
                 if not self.frames:
                     break
@@ -451,7 +509,7 @@ class PersonaDeckApp:
             wait = max(0.002, min(0.25, next_dt / speed))
             deadline = time.perf_counter() + wait
             while time.perf_counter() < deadline:
-                if self._stop_event.is_set() or not self.is_playing:
+                if self._play_stop.is_set() or not self.is_playing:
                     break
                 rem = deadline - time.perf_counter()
                 if rem > 0.003:
@@ -494,9 +552,41 @@ class PersonaDeckApp:
         self._skim_to(target)
         self.slider.set(target)
 
-    # ------------------------------------------------------------------ Live Canvas Refresh (~30 Hz)
+    # ------------------------------------------------------------------ UI Refresh (~30 Hz)
 
     def _ui_tick(self) -> None:
+        now = time.monotonic()
+        live_active = (now - self._rx_last_time) < 1.0 and self._rx_total_packets > 0
+
+        if self._rx_error:
+            self.rx_label.configure(text=f"ERR: {self._rx_error}", fg=RED)
+            self.status_badge.configure(text="PORT ERR", bg=RED, fg="#15161e")
+        elif self.is_recording:
+            self.status_badge.configure(text=f"REC :{self._bound_port}", bg=RED, fg="#15161e")
+            self.rx_label.configure(
+                text=f"LIVE RX: {self._rx_hz:5.1f} Hz | {self._rx_total_packets} pkts from {self._rx_last_sender or 'waiting...'}",
+                fg=GREEN if live_active else YELLOW,
+            )
+        elif self.is_playing:
+            self.status_badge.configure(text="PLAYING", bg=GREEN, fg="#15161e")
+            self.rx_label.configure(
+                text=f"REPLAY -> {self.target_host.get()}:{self.target_port.get()}  (Listener :{self._bound_port} standby)",
+                fg=CYAN,
+            )
+        elif live_active:
+            self.status_badge.configure(text=f"LIVE {self._rx_hz:.0f}Hz", bg=GREEN, fg="#15161e")
+            fwd = f" -> VRCFT {self.target_host.get()}:{self.target_port.get()}" if self.pass_through.get() else ""
+            self.rx_label.configure(
+                text=f"LIVE RX: {self._rx_hz:5.1f} Hz | {self._rx_total_packets} pkts from {self._rx_last_sender}{fwd}",
+                fg=GREEN,
+            )
+        else:
+            self.status_badge.configure(text=f"WAIT :{self._bound_port or '?'}", bg=BORDER, fg=FG)
+            self.rx_label.configure(
+                text=f"Listening on UDP :{self._bound_port} — on Vision Pro tap '9096 Deck' + 'Stream 90 Hz'",
+                fg=MUTED,
+            )
+
         if self.is_recording:
             with self._lock:
                 n = len(self.frames)
@@ -522,7 +612,6 @@ class PersonaDeckApp:
         h = max(120, c.winfo_height())
         p = self._last_payload
 
-        # Right & Left Eyes
         rx = (p[0] - p[1]) / 255.0
         ry = (p[2] - p[3]) / 255.0
         lx = (p[5] - p[4]) / 255.0
@@ -546,7 +635,6 @@ class PersonaDeckApp:
                 c.create_rectangle(cx - rad, cy - rad, cx + rad, lid_y, fill="#363c5e", outline="")
             c.create_text(cx, cy + rad + 12, text=label, fill=MUTED, font=("Segoe UI", 8))
 
-        # Key Expression Bars
         bars = [
             ("JawOpen", p[36] / 255.0, CYAN),
             ("Smile", max(p[70], p[71]) / 255.0, GREEN),
@@ -568,8 +656,10 @@ class PersonaDeckApp:
             c.create_text(x1 + bar_w - 102, y + 6, text=f"{val:.2f}", anchor="w", fill=MUTED, font=("Consolas", 8))
 
     def _on_close(self) -> None:
+        self._closed = True
         self.stop_play()
         self.stop_record()
+        self._stop_listener()
         self.tx_sock.close()
         self.root.destroy()
 

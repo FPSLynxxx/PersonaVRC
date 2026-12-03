@@ -33,6 +33,7 @@ targets:
         NSCameraUsageDescription: "PersonaVRC processes Persona virtual camera frames ephemerally in on-device memory to estimate facial expression and gaze weights for real-time local avatar animation on your PC. Video frames are never recorded or uploaded."
         NSLocalNetworkUsageDescription: "PersonaVRC transmits 108-byte quantized facial expression and gaze datagrams over your local Wi-Fi network to your PC VRChat bridge daemon."
         NSMicrophoneUsageDescription: "Optionally analyzes local microphone RMS and zero-crossing energy in volatile memory to enhance fast bilabial speech closures (P/B/M)."
+        NSWorldSensingUsageDescription: "PersonaVRC uses headset orientation inside Immersive Probe for 0 ms Vestibulo-Ocular Reflex (VOR) eye stabilization and head-locked Persona camera anchoring."
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
         UIApplicationSceneManifest:
