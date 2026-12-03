@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Network
+import QuartzCore
 import os
 
 /// Snapshot of UDP transport statistics for the HUD.
@@ -8,21 +9,31 @@ public struct UDPTransportStats: Sendable {
     public var enabled: Bool = false
     public var host: String = "192.168.1.99"
     public var port: UInt16 = 9095
+    public var diagPort: UInt16 = 9097
     public var packetsSent: UInt64 = 0
+    public var diagPacketsSent: UInt64 = 0
     public var sendErrors: UInt64 = 0
     public var wmmVoiceQueueActive: Bool = false
     public var dscpEFActive: Bool = false
+    public var pcLinked: Bool = false
+    public var pcLinkSource: String = "—"
     public var lastError: String? = nil
 }
 
 /// Section 6.1: Non-blocking POSIX `SOCK_DGRAM` UDP sender configured for
 /// IEEE 802.11e Hardware Voice Queue (`SO_TC_VO`) and DSCP Expedited Forwarding (`0xB8`).
-/// Transmits exact 108-byte datagrams at 90 Hz (~9.72 KB/s uplink).
+/// Transmits exact 108-byte datagrams at 90 Hz (~9.72 KB/s uplink) to `host:port`,
+/// plus 2 Hz JSON profiling/diagnostics telemetry to `host:9097`, and listens for
+/// tiny 1 Hz `PVRC_ACK` heartbeats back from PC VRCFT / PersonaDeck / DiagMonitor!
 public final class PrioritizedUDPClient {
     private var fd: Int32 = -1
     private var destAddr = sockaddr_in()
+    private var diagFd: Int32 = -1
+    private var diagAddr = sockaddr_in()
     private var sequence: UInt32 = 0
     private var packetBuffer: [UInt8] = Array(repeating: 0, count: UEKey.packetByteCount)
+    private var ackScratch: [UInt8] = Array(repeating: 0, count: 64)
+    private var lastAckTime: TimeInterval = -100
     private var permissionProbe: NWConnection?
 
     private let lock = OSAllocatedUnfairLock(initialState: UDPTransportStats())
@@ -32,18 +43,51 @@ public final class PrioritizedUDPClient {
             $0.host = host
             $0.port = port
         }
+        configureDiagnosticsSocket(host: host, diagPort: 9097)
     }
 
     deinit {
         closeSocket()
+        closeDiagSocket()
     }
 
     public func currentStats() -> UDPTransportStats {
-        lock.withLock { $0 }
+        let now = CACurrentMediaTime()
+        let linked = (now - lastAckTime) < 4.5
+        return lock.withLock { s in
+            var copy = s
+            copy.pcLinked = linked
+            if !linked { copy.pcLinkSource = "—" }
+            return copy
+        }
+    }
+
+    /// Configures the always-ready non-blocking diagnostics uplink (`host:9097`).
+    public func configureDiagnosticsSocket(host: String, diagPort: UInt16 = 9097) {
+        closeDiagSocket()
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = diagPort.bigEndian
+        let ipOK = host.withCString { inet_pton(AF_INET, $0, &addr.sin_addr) }
+        guard ipOK == 1 else { return }
+
+        let sock = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard sock >= 0 else { return }
+        let flags = fcntl(sock, F_GETFL, 0)
+        _ = fcntl(sock, F_SETFL, flags | O_NONBLOCK)
+        self.diagFd = sock
+        self.diagAddr = addr
+        lock.withLock {
+            $0.host = host
+            $0.diagPort = diagPort
+        }
     }
 
     /// Configures and opens the non-blocking WMM AC_VO socket targeting `host:port`.
     public func configure(host: String, port: UInt16, enabled: Bool) {
+        configureDiagnosticsSocket(host: host, diagPort: 9097)
+
         lock.withLock { state in
             state.host = host
             state.port = port
@@ -129,7 +173,6 @@ public final class PrioritizedUDPClient {
         conn.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready:
-                // Send a tiny 1-byte probe? No — send a valid 108B zero-flag frame so visionOS forces LAN permission check!
                 let probe = Data(count: UEKey.packetByteCount)
                 conn.send(content: probe, completion: .contentProcessed { _ in
                     conn.cancel()
@@ -158,6 +201,63 @@ public final class PrioritizedUDPClient {
         lock.withLock {
             $0.wmmVoiceQueueActive = false
             $0.dscpEFActive = false
+        }
+    }
+
+    private func closeDiagSocket() {
+        if diagFd >= 0 {
+            Darwin.close(diagFd)
+            diagFd = -1
+        }
+    }
+
+    /// Non-blocking drain of any tiny `PVRC_ACK:<source>` replies from PC VRCFT / PersonaDeck / DiagMonitor.
+    public func pollAck(now: TimeInterval) {
+        drainAckFrom(socketFd: fd, now: now)
+        drainAckFrom(socketFd: diagFd, now: now)
+    }
+
+    private func drainAckFrom(socketFd: Int32, now: TimeInterval) {
+        guard socketFd >= 0 else { return }
+        var attempts = 0
+        while attempts < 4 {
+            attempts += 1
+            let n: Int = ackScratch.withUnsafeMutableBytes { buf in
+                Darwin.recv(socketFd, buf.baseAddress, buf.count, 0)
+            }
+            if n <= 0 { break }
+            if n >= 8, let text = String(bytes: ackScratch.prefix(n), encoding: .utf8), text.hasPrefix("PVRC_ACK") {
+                lastAckTime = now
+                let parts = text.split(separator: ":")
+                let src = parts.count >= 2 ? String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines) : "PC"
+                lock.withLock {
+                    $0.pcLinked = true
+                    $0.pcLinkSource = src.isEmpty ? "PC" : src
+                }
+            }
+        }
+    }
+
+    /// Sends a lightweight JSON profiling & diagnostics snapshot to `host:9097` (non-blocking, ~2 Hz).
+    public func sendDiagnosticJSON(_ data: Data) {
+        guard diagFd >= 0, !data.isEmpty, data.count <= 1400 else { return }
+        var addrCopy = diagAddr
+        let sent: Int = data.withUnsafeBytes { rawBuf in
+            withUnsafePointer(to: &addrCopy) { addrPtr in
+                addrPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.sendto(
+                        diagFd,
+                        rawBuf.baseAddress,
+                        rawBuf.count,
+                        0,
+                        saPtr,
+                        socklen_t(MemoryLayout<sockaddr_in>.size)
+                    )
+                }
+            }
+        }
+        if sent == data.count {
+            lock.withLock { $0.diagPacketsSent += 1 }
         }
     }
 

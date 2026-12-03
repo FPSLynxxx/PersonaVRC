@@ -40,6 +40,12 @@ public struct DashboardView: View {
                 label: t.frame.state.rawValue,
                 color: stateColor(t.frame.state)
             )
+            statusPill(
+                label: coordinator.hasCustomCalibration
+                    ? (coordinator.hasGazeCalibration ? "CAL: FULL" : "CAL: FACE")
+                    : "NO CAL",
+                color: coordinator.hasCustomCalibration ? Color.mint : Color.orange
+            )
             Text("UDP: \(t.udp.packetsSent)")
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(t.udp.enabled ? Color.cyan : Color.secondary)
@@ -151,15 +157,24 @@ public struct DashboardView: View {
 
             LazyVGrid(columns: cols, spacing: 12) {
                 ForEach(CalibrationStep.allCases, id: \.rawValue) { step in
+                    let done = coordinator.isStepCalibrated(step)
                     Button {
                         coordinator.startSingleStepCalibration(step)
                     } label: {
-                        Text(step.shortTitle)
-                            .font(.subheadline.weight(.semibold))
-                            .frame(maxWidth: .infinity, minHeight: 48)
+                        HStack(spacing: 6) {
+                            if done {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .foregroundStyle(Color.green)
+                                    .font(.caption)
+                            }
+                            Text(step.shortTitle)
+                                .font(.subheadline.weight(.semibold))
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 48)
                     }
                     .buttonStyle(.bordered)
-                    .tint(step.isFastGazeStep ? Color.cyan : Color.mint)
+                    .tint(done ? Color.green : (step.isFastGazeStep ? Color.cyan : Color.mint))
                     .buttonBorderShape(.capsule)
                     .contentShape(Capsule())
                     .hoverEffect(.highlight)
@@ -182,10 +197,23 @@ public struct DashboardView: View {
         return step.title
     }
 
+    private func calibrationProgressFraction(_ step: CalibrationStep) -> Double {
+        if coordinator.wizardSingleStepMode { return 1.0 }
+        if coordinator.wizardGazeOnlyMode,
+           let idx = CalibrationStep.gazeOnlySteps.firstIndex(of: step) {
+            return Double(idx + 1) / Double(CalibrationStep.gazeOnlySteps.count)
+        }
+        return Double(step.rawValue + 1) / Double(CalibrationStep.allCases.count)
+    }
+
     private func centeredCalibrationOverlay(step: CalibrationStep) -> some View {
         let pos = step.targetPosition
         return ZStack {
-            VStack(spacing: 18) {
+            VStack(spacing: 16) {
+                ProgressView(value: calibrationProgressFraction(step))
+                    .tint(Color.mint)
+                    .frame(maxWidth: 460)
+
                 Text(calibrationStepHeading(step))
                     .font(.title2.bold())
                     .foregroundStyle(Color.mint)
@@ -338,6 +366,14 @@ public struct DashboardView: View {
             }
             Spacer()
             statusPill(
+                label: coordinator.hasCustomCalibration
+                    ? (coordinator.hasGazeCalibration ? "CAL: FACE+GAZE" : "CAL: ACTIVE")
+                    : "CAL: DEFAULT",
+                color: coordinator.hasCustomCalibration
+                    ? (coordinator.hasGazeCalibration ? Color.mint : Color.green)
+                    : Color.orange
+            )
+            statusPill(
                 label: coordinator.telemetry.frame.state.rawValue,
                 color: stateColor(coordinator.telemetry.frame.state)
             )
@@ -381,7 +417,9 @@ public struct DashboardView: View {
     }
 
     private var tongueCheekDebugCard: some View {
-        let dbg = coordinator.telemetry.capture.debug
+        let cap = coordinator.telemetry.capture
+        let dbg = cap.debug
+        let t = coordinator.telemetry
         let biteLabel: String
         if dbg.restingBiteAsym > 0.16 {
             biteLabel = String(format: "Overbite (%+.2f)", dbg.restingBiteAsym)
@@ -393,7 +431,7 @@ public struct DashboardView: View {
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Label("Tongue / Cheek / Bite / Gaze Debug", systemImage: "waveform.path.ecg")
+                Label("Profiler & Tongue / Cheek / Bite / Gaze Debug", systemImage: "waveform.path.ecg")
                     .font(.headline)
                 Spacer()
                 statusPill(
@@ -403,6 +441,24 @@ public struct DashboardView: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
+                // 0. Live On-Device Profiler strip (also streamed to PC:9097 at 2 Hz!)
+                HStack(spacing: 8) {
+                    Text("Perf")
+                        .font(.caption.bold().monospaced())
+                        .foregroundStyle(Color.green)
+                        .frame(width: 56, alignment: .leading)
+                    Text(
+                        String(
+                            format: "Vis %.1fms Prb %.1fms A:%.1f(p95 %.1f) 90Hz %.0fus | %.0fMB ",
+                            cap.visionMs, cap.probeMs, cap.loopATotalMs, cap.loopAP95Ms,
+                            t.synthTickUs, t.memoryMB
+                        ) + t.thermalState
+                    )
+                    .font(.caption2.monospacedDigit())
+                    .lineLimit(1)
+                }
+
+                Divider().opacity(0.25)
                 // 1. Tongue probe live telemetry
                 HStack(spacing: 8) {
                     Text("Tongue")
@@ -435,17 +491,16 @@ public struct DashboardView: View {
 
                 Divider().opacity(0.25)
 
-                // 2. CheekPuff independent L/R live telemetry (contour + buccal shading)
+                // 2. CheekPuff & CheekSuck independent L/R live telemetry
                 HStack(spacing: 8) {
                     Text("Cheeks")
                         .font(.caption.bold().monospaced())
                         .foregroundStyle(Color.cyan)
                         .frame(width: 56, alignment: .leading)
                     Text(String(
-                        format: "R(%+.1f%% sh%+.2f)->%.2f | L(%+.1f%% sh%+.2f)->%.2f | Gt %.2f",
-                        dbg.cheekExpandRPct, dbg.cheekShadeDeltaR, dbg.cheekPuffR,
-                        dbg.cheekExpandLPct, dbg.cheekShadeDeltaL, dbg.cheekPuffL,
-                        dbg.cheekGate
+                        format: "R(%+.1f%% sh%+.2f) P:%.2f S:%.2f | L(%+.1f%% sh%+.2f) P:%.2f S:%.2f",
+                        dbg.cheekExpandRPct, dbg.cheekShadeDeltaR, dbg.cheekPuffR, dbg.cheekSuckR,
+                        dbg.cheekExpandLPct, dbg.cheekShadeDeltaL, dbg.cheekPuffL, dbg.cheekSuckL
                     ))
                     .font(.caption2.monospacedDigit())
                     .lineLimit(1)
@@ -740,12 +795,12 @@ public struct DashboardView: View {
                     .font(.headline)
                 Spacer()
                 statusPill(
-                    label: udp.wmmVoiceQueueActive ? "WMM AC_VO" : "Socket Off",
-                    color: udp.wmmVoiceQueueActive ? Color.green : Color.secondary
+                    label: udp.pcLinked ? "PC: \(udp.pcLinkSource)" : "PC: WAIT",
+                    color: udp.pcLinked ? Color.green : Color.secondary
                 )
                 statusPill(
-                    label: udp.dscpEFActive ? "DSCP EF" : "Best-Effort",
-                    color: udp.dscpEFActive ? Color.mint : Color.secondary
+                    label: udp.wmmVoiceQueueActive ? "WMM AC_VO" : "Socket Off",
+                    color: udp.wmmVoiceQueueActive ? Color.mint : Color.secondary
                 )
             }
 
@@ -815,6 +870,9 @@ public struct DashboardView: View {
             HStack(spacing: 16) {
                 Text("Sent: \(udp.packetsSent) pkts")
                     .font(.caption.monospacedDigit())
+                Text("Diag(:9097): \(udp.diagPacketsSent)")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(coordinator.diagUplinkEnabled ? Color.cyan : Color.secondary)
                 Text("Errors: \(udp.sendErrors)")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(udp.sendErrors > 0 ? Color.orange : Color.secondary)
@@ -971,7 +1029,9 @@ public struct DashboardView: View {
             togglePill("Bite Cancel", isOn: $coordinator.biteCancelEnabled) {
                 coordinator.applyCaptureSettings()
             }
-            togglePill("Debug", isOn: $coordinator.showDebugPanel) {}
+            togglePill("Debug", isOn: $coordinator.showDebugPanel) {
+                coordinator.saveSettings()
+            }
 
             Button {
                 coordinator.cycleAvatarPreset()
@@ -1067,7 +1127,13 @@ public struct DashboardView: View {
     }
 
     private var tuningRowSystem: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 10) {
+            togglePill("AutoStart", isOn: $coordinator.autoStartEnabled) {
+                coordinator.saveSettings()
+            }
+            togglePill("PC Diag", isOn: $coordinator.diagUplinkEnabled) {
+                coordinator.applySynthSettings()
+            }
             togglePill("Mirror", isOn: $coordinator.mirrorHorizontal) {
                 coordinator.applyCaptureSettings()
             }
@@ -1080,10 +1146,10 @@ public struct DashboardView: View {
             togglePill("ANE", isOn: $coordinator.runANEBenchmark) {
                 coordinator.applyCaptureSettings()
             }
-            togglePill("Idle Gate", isOn: $coordinator.idleGateEnabled) {
+            togglePill("Idle", isOn: $coordinator.idleGateEnabled) {
                 coordinator.applyCaptureSettings()
             }
-            togglePill("BlinkLatch", isOn: $coordinator.blinkLatchEnabled) {
+            togglePill("Blink", isOn: $coordinator.blinkLatchEnabled) {
                 coordinator.applySynthSettings()
             }
             togglePill("VOR", isOn: $coordinator.vorLockEnabled) {

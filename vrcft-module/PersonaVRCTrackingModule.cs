@@ -49,8 +49,10 @@ public sealed class PersonaVRCTrackingModule : ExtTrackingModule
     private bool _hasValidFrame;
     private long _lastPacketTimestamp;
     private long _lastValidFaceTimestamp;
+    private long _lastAckTimestamp;
     private long _lastStatsLogTimestamp;
     private ulong _statsWindowPackets;
+    private static readonly byte[] AckBytes = System.Text.Encoding.ASCII.GetBytes("PVRC_ACK:VRCFT");
 
     public override (bool SupportsEye, bool SupportsExpression) Supported => (true, true);
 
@@ -192,7 +194,11 @@ public sealed class PersonaVRCTrackingModule : ExtTrackingModule
         {
             // Blocking wait (up to 15 ms) for first packet when idle, then drain all buffered packets
             var raw = _udpClient.Receive(ref remote);
-            updated |= ProcessDatagram(raw);
+            if (ProcessDatagram(raw))
+            {
+                updated = true;
+                MaybeSendAck(remote);
+            }
 
             while (_udpClient.Available > 0)
             {
@@ -217,6 +223,22 @@ public sealed class PersonaVRCTrackingModule : ExtTrackingModule
         }
 
         return updated;
+    }
+
+    private void MaybeSendAck(IPEndPoint remote)
+    {
+        if (_udpClient is null || remote.Address.Equals(IPAddress.Any)) return;
+        var now = Stopwatch.GetTimestamp();
+        if (Stopwatch.GetElapsedTime(_lastAckTimestamp, now).TotalMilliseconds < 1000.0) return;
+        _lastAckTimestamp = now;
+        try
+        {
+            _udpClient.Send(AckBytes, AckBytes.Length, remote);
+        }
+        catch
+        {
+            // Non-fatal: ACK is best-effort telemetry only
+        }
     }
 
     internal bool ProcessDatagram(ReadOnlySpan<byte> datagram)

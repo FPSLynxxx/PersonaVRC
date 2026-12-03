@@ -469,9 +469,8 @@ public final class OculomotorSynthesizer {
         // Interpolating across the 3 ticks per 30 Hz camera frame eliminates 3x derivative velocity spikes!
         let interpFrac = min(1.0, Float(ticksSinceFreshObs + 1) / 3.0)
         for idx in 14...90 {
-            // Skip strictly zeroed nasal constrict & cheek suck unless opted in
-            if idx == UEKey.nasalConstrictRight.rawValue || idx == UEKey.nasalConstrictLeft.rawValue
-                || idx == UEKey.cheekSuckRight.rawValue || idx == UEKey.cheekSuckLeft.rawValue {
+            // Keep strictly zeroed nasal constrict unused; CheekSuck is now active!
+            if idx == UEKey.nasalConstrictRight.rawValue || idx == UEKey.nasalConstrictLeft.rawValue {
                 ue[idx] = 0
                 continue
             }

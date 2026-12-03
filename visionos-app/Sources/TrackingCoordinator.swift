@@ -1,13 +1,14 @@
 import ARKit
 import AudioToolbox
 import CoreGraphics
+import Darwin
 import Foundation
 import QuartzCore
 import SwiftUI
 import os
 import simd
 
-/// Throttled (~15 Hz) immutable snapshot consumed by SwiftUI Dashboard & Immersive HUD.
+/// Throttled (~7.5 Hz) immutable snapshot consumed by SwiftUI Dashboard & Immersive HUD.
 /// Prevents 90 Hz `@Published` re-evaluation overhead.
 public struct UITelemetrySnapshot: Sendable {
     public var capture = CaptureDiagnostics()
@@ -18,6 +19,9 @@ public struct UITelemetrySnapshot: Sendable {
     public var aneInferenceCount: UInt64 = 0
     public var udp = UDPTransportStats()
     public var synthFPS: Double = 0
+    public var synthTickUs: Double = 0
+    public var memoryMB: Double = 0
+    public var thermalState: String = "Nominal"
     public var frame = SynthesizedFrame90Hz.empty
     public var headTrackingActive: Bool = false
     public var headYawDeg: Float = 0
@@ -53,6 +57,8 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
         var micPlosiveEnabled: Bool = false
         var perEyeGazeEnabled: Bool = true
         var smoothingLevel: SmoothingLevel = .medium
+        var diagUplinkEnabled: Bool = true
+        var calibratedStepsMask: UInt32 = 0
         var immersiveOpen: Bool = false
     }
     private let synthConfigLock = OSAllocatedUnfairLock(initialState: SynthConfig())
@@ -61,6 +67,9 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
     private var synthFPSStart: TimeInterval = 0
     private var synthFPSCount: Int = 0
     private var currentSynthFPS: Double = 0
+    private var emaSynthTickUs: Double = 0
+    private var cachedMemoryMB: Double = 0
+    private var cachedThermal: String = "Nominal"
     private var syntheticPhaseTime: TimeInterval = 0
     private var lastSyntheticObsTick: TimeInterval = 0
 
@@ -98,18 +107,32 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
         synthConfigLock.withLock { $0.syntheticDemo = enabled }
     }
 
-    public func setSynthFlags(vor: Bool, blinkLatch: Bool, micPlosive: Bool, perEyeGaze: Bool, smoothing: SmoothingLevel) {
+    public func setSynthFlags(
+        vor: Bool,
+        blinkLatch: Bool,
+        micPlosive: Bool,
+        perEyeGaze: Bool,
+        smoothing: SmoothingLevel,
+        diagUplink: Bool,
+        stepsMask: UInt32
+    ) {
         synthConfigLock.withLock {
             $0.vorEnabled = vor
             $0.blinkLatchEnabled = blinkLatch
             $0.micPlosiveEnabled = micPlosive
             $0.perEyeGazeEnabled = perEyeGaze
             $0.smoothingLevel = smoothing
+            $0.diagUplinkEnabled = diagUplink
+            $0.calibratedStepsMask = stepsMask
         }
     }
 
     public func configureUDP(host: String, port: UInt16, enabled: Bool) {
         udpClient.configure(host: host, port: port, enabled: enabled)
+    }
+
+    public func configureDiagHost(_ host: String) {
+        udpClient.configureDiagnosticsSocket(host: host, diagPort: 9097)
     }
 
     public func setMicRunning(_ enabled: Bool) {
@@ -218,6 +241,38 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
 
         udpClient.sendFrame(flags: frame.flags, ueWeights: frame.ueWeights)
 
+        let tickUs = (CACurrentMediaTime() - now) * 1_000_000.0
+        emaSynthTickUs = emaSynthTickUs == 0 ? tickUs : (emaSynthTickUs * 0.90 + tickUs * 0.10)
+
+        // Poll PC ACK heartbeats & send lightweight 2 Hz JSON diagnostics + profiling to PC:9097!
+        if synthTickCount % 45 == 0 {
+            udpClient.pollAck(now: now)
+            cachedMemoryMB = Self.currentMemoryFootprintMB()
+            cachedThermal = Self.currentThermalLabel()
+            if cfg.diagUplinkEnabled {
+                let cap = captureEngine.currentDiagnostics()
+                let udpStats = udpClient.currentStats()
+                if let jsonData = Self.encodeDiagnosticsJSON(
+                    now: now,
+                    tick: synthTickCount,
+                    cap: cap,
+                    udp: udpStats,
+                    frame: frame,
+                    synthFPS: currentSynthFPS,
+                    synthUs: emaSynthTickUs,
+                    aneP50Ms: aneTracker.p50LatencyMs,
+                    memMB: cachedMemoryMB,
+                    thermal: cachedThermal,
+                    cfg: cfg,
+                    isCalibrated: captureEngine.isProfileCustomCalibrated(),
+                    gazeCalibrated: captureEngine.isProfileGazeCalibrated(),
+                    topUE: Self.extractTopExpressions(from: frame.ueWeights)
+                ) {
+                    udpClient.sendDiagnosticJSON(jsonData)
+                }
+            }
+        }
+
         // Emit throttled UI snapshot at ~7.5 Hz (every 12th 90 Hz tick) so SwiftUI & RealityView stay 90 fps smooth!
         if synthTickCount % 12 == 0 {
             let headInfo = headPoseLock.withLock { $0 }
@@ -230,6 +285,9 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
                 aneInferenceCount: aneTracker.inferenceCount,
                 udp: udpClient.currentStats(),
                 synthFPS: currentSynthFPS,
+                synthTickUs: emaSynthTickUs,
+                memoryMB: cachedMemoryMB,
+                thermalState: cachedThermal,
                 frame: frame,
                 headTrackingActive: headInfo.active,
                 headYawDeg: headInfo.yawDeg,
@@ -242,6 +300,112 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
             latestSnapshotLock.withLock { $0 = snap }
             onTelemetrySnapshot?(snap)
         }
+    }
+
+    private static func currentMemoryFootprintMB() -> Double {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let kerr: kern_return_t = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), intPtr, &count)
+            }
+        }
+        guard kerr == KERN_SUCCESS else { return 0 }
+        return Double(info.phys_footprint) / (1024.0 * 1024.0)
+    }
+
+    private static func currentThermalLabel() -> String {
+        switch ProcessInfo.processInfo.thermalState {
+        case .nominal: return "Nominal"
+        case .fair: return "Fair"
+        case .serious: return "Serious"
+        case .critical: return "Critical"
+        @unknown default: return "Unknown"
+        }
+    }
+
+    private static func encodeDiagnosticsJSON(
+        now: TimeInterval,
+        tick: UInt64,
+        cap: CaptureDiagnostics,
+        udp: UDPTransportStats,
+        frame: SynthesizedFrame90Hz,
+        synthFPS: Double,
+        synthUs: Double,
+        aneP50Ms: Double,
+        memMB: Double,
+        thermal: String,
+        cfg: SynthConfig,
+        isCalibrated: Bool,
+        gazeCalibrated: Bool,
+        topUE: [(name: String, value: Float)]
+    ) -> Data? {
+        let d = cap.debug
+        var topMap: [String: Double] = [:]
+        for item in topUE.prefix(8) {
+            topMap[item.name] = (Double(item.value) * 100.0).rounded() / 100.0
+        }
+        let payload: [String: Any] = [
+            "t": (now * 100.0).rounded() / 100.0,
+            "tick": tick,
+            "perf": [
+                "cam_fps": (cap.captureFPS * 10.0).rounded() / 10.0,
+                "synth_fps": (synthFPS * 10.0).rounded() / 10.0,
+                "vision_ms": (cap.visionMs * 100.0).rounded() / 100.0,
+                "probe_ms": (cap.probeMs * 100.0).rounded() / 100.0,
+                "loop_a_ms": (cap.loopATotalMs * 100.0).rounded() / 100.0,
+                "loop_a_p95": (cap.loopAP95Ms * 100.0).rounded() / 100.0,
+                "synth_us": synthUs.rounded(),
+                "ane_p50_ms": (aneP50Ms * 100.0).rounded() / 100.0,
+                "mem_mb": (memMB * 10.0).rounded() / 10.0,
+                "thermal": thermal,
+                "udp_sent": udp.packetsSent,
+                "udp_err": udp.sendErrors,
+                "pc_linked": udp.pcLinked,
+                "pc_src": udp.pcLinkSource
+            ],
+            "cal": [
+                "active": isCalibrated,
+                "gaze": gazeCalibrated,
+                "mask": cfg.calibratedStepsMask,
+                "per_eye": cfg.perEyeGazeEnabled,
+                "smooth": cfg.smoothingLevel.rawValue,
+                "bite_cancel": d.biteCancelEnabled,
+                "bite_asym": (Double(d.restingBiteAsym) * 100.0).rounded() / 100.0
+            ],
+            "tongue": [
+                "pink": (Double(d.tonguePinkRatio) * 100.0).rounded() / 100.0,
+                "in": (Double(d.tongueInnerPink) * 100.0).rounded() / 100.0,
+                "out": (Double(d.tongueOuterPink) * 100.0).rounded() / 100.0,
+                "rgb": [d.tongueMeanR, d.tongueMeanG, d.tongueMeanB],
+                "red": d.tongueMeanRedness,
+                "flr": (Double(d.tongueFloor) * 100.0).rounded() / 100.0,
+                "pk": (Double(d.tonguePeak) * 100.0).rounded() / 100.0,
+                "gate": d.tongueGateOpen,
+                "val": (Double(d.tongueOut) * 100.0).rounded() / 100.0
+            ],
+            "cheeks": [
+                "exp_r": (Double(d.cheekExpandRPct) * 10.0).rounded() / 10.0,
+                "exp_l": (Double(d.cheekExpandLPct) * 10.0).rounded() / 10.0,
+                "sh_r": (Double(d.cheekShadeDeltaR) * 100.0).rounded() / 100.0,
+                "sh_l": (Double(d.cheekShadeDeltaL) * 100.0).rounded() / 100.0,
+                "puff_r": (Double(d.cheekPuffR) * 100.0).rounded() / 100.0,
+                "puff_l": (Double(d.cheekPuffL) * 100.0).rounded() / 100.0,
+                "suck_r": (Double(d.cheekSuckR) * 100.0).rounded() / 100.0,
+                "suck_l": (Double(d.cheekSuckL) * 100.0).rounded() / 100.0
+            ],
+            "gaze": [
+                "state": frame.state.rawValue,
+                "yr": (Double(frame.yawRightDeg) * 10.0).rounded() / 10.0,
+                "pr": (Double(frame.pitchRightDeg) * 10.0).rounded() / 10.0,
+                "yl": (Double(frame.yawLeftDeg) * 10.0).rounded() / 10.0,
+                "pl": (Double(frame.pitchLeftDeg) * 10.0).rounded() / 10.0,
+                "dnx_r": (Double(d.downCrossXRight) * 100.0).rounded() / 100.0,
+                "dnx_l": (Double(d.downCrossXLeft) * 100.0).rounded() / 100.0
+            ],
+            "top": topMap
+        ]
+        return try? JSONSerialization.data(withJSONObject: payload, options: [])
     }
 
     private static func makeSyntheticObservation(t: TimeInterval, now: TimeInterval, frame: UInt64) -> Observation30Hz {
@@ -296,10 +460,11 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
             .eyeClosedRight, .eyeClosedLeft,
             .jawOpen, .mouthClosed,
             .mouthCornerPullRight, .mouthCornerPullLeft,
-            .browInnerUpRight, .browOuterUpRight, .browLowererRight,
-            .cheekSquintRight, .cheekPuffRight,
+            .browInnerUpRight, .browOuterUpRight, .browLowererRight, .browPinchRight,
+            .cheekSquintRight, .cheekPuffRight, .cheekSuckRight,
             .lipPuckerUpperRight, .lipFunnelUpperRight, .lipSuckUpperRight,
-            .mouthFrownRight, .mouthPressRight, .tongueOut
+            .mouthFrownRight, .mouthPressRight, .mouthRaiserLower, .noseSneerRight,
+            .mouthUpperLeft, .mouthUpperRight, .tongueOut
         ]
         var pairs: [(name: String, value: Float)] = []
         pairs.reserveCapacity(tracked.count)
@@ -313,7 +478,51 @@ public final class TrackingPipelineRuntime: @unchecked Sendable {
     }
 }
 
-/// Main-actor UI state bridge observing the 15 Hz snapshots from `TrackingPipelineRuntime`.
+/// Persisted UI preferences saved to `UserDefaults` across app restarts.
+private struct PersistedUISettings: Codable {
+    var targetHost: String = "192.168.1.99"
+    var targetPortText: String = "9095"
+    var autoStart: Bool = false
+    var diagUplinkEnabled: Bool = true
+    var mirrorHorizontal: Bool = true
+    var runANEBenchmark: Bool = false
+    var previewEnabled: Bool = true
+    var idleGateEnabled: Bool = true
+    var vorLockEnabled: Bool = true
+    var blinkLatchEnabled: Bool = true
+    var perEyeGazeEnabled: Bool = true
+    var biteCancelEnabled: Bool = true
+    var showDebugPanel: Bool = true
+    var micPlosiveEnabled: Bool = false
+    var mouthGain: Float = 1.25
+    var eyeGain: Float = 1.25
+    var symmetryRaw: Int = SymmetryAssistLevel.balanced.rawValue
+    var smoothingRaw: Int = SmoothingLevel.medium.rawValue
+    var presetRaw: String = AvatarPreset.balanced.rawValue
+    var calibratedStepsMask: UInt32 = 0
+
+    static let storageKey = "PersonaVRC.UISettings.v1"
+
+    static func load() -> PersistedUISettings {
+        guard let data = UserDefaults.standard.data(forKey: storageKey),
+              let decoded = try? JSONDecoder().decode(PersistedUISettings.self, from: data) else {
+            return PersistedUISettings()
+        }
+        return decoded
+    }
+
+    func save() {
+        if let data = try? JSONEncoder().encode(self) {
+            UserDefaults.standard.set(data, forKey: Self.storageKey)
+        }
+    }
+
+    static func clear() {
+        UserDefaults.standard.removeObject(forKey: storageKey)
+    }
+}
+
+/// Main-actor UI state bridge observing the 7.5 Hz snapshots from `TrackingPipelineRuntime`.
 @MainActor
 public final class TrackingCoordinator: ObservableObject {
     @Published public var trackingEnabled: Bool = false
@@ -321,6 +530,8 @@ public final class TrackingCoordinator: ObservableObject {
     @Published public var udpEnabled: Bool = false
     @Published public var targetHost: String = "192.168.1.99"
     @Published public var targetPortText: String = "9095"
+    @Published public var autoStartEnabled: Bool = false
+    @Published public var diagUplinkEnabled: Bool = true
     @Published public var mirrorHorizontal: Bool = true
     @Published public var runANEBenchmark: Bool = false
     @Published public var previewEnabled: Bool = true
@@ -336,6 +547,7 @@ public final class TrackingCoordinator: ObservableObject {
     @Published public var symmetryAssist: SymmetryAssistLevel = .balanced
     @Published public var smoothingLevel: SmoothingLevel = .medium
     @Published public var activePreset: AvatarPreset = .balanced
+    @Published public var calibratedStepsMask: UInt32 = 0
     @Published public var activeWizardStep: CalibrationStep? = nil
     @Published public var wizardGazeOnlyMode: Bool = false
     @Published public var wizardSingleStepMode: Bool = false
@@ -344,6 +556,7 @@ public final class TrackingCoordinator: ObservableObject {
     @Published public var wizardCapturing: Bool = false
     @Published public var quickNeutralCountdown: Int = 0
     @Published public var hasCustomCalibration: Bool = false
+    @Published public var hasGazeCalibration: Bool = false
     @Published public var immersiveProbeOpen: Bool = false
 
     @Published public var telemetry = UITelemetrySnapshot()
@@ -359,6 +572,28 @@ public final class TrackingCoordinator: ObservableObject {
     }
 
     public init() {
+        let saved = PersistedUISettings.load()
+        targetHost = saved.targetHost
+        targetPortText = saved.targetPortText
+        autoStartEnabled = saved.autoStart
+        diagUplinkEnabled = saved.diagUplinkEnabled
+        mirrorHorizontal = saved.mirrorHorizontal
+        runANEBenchmark = saved.runANEBenchmark
+        previewEnabled = saved.previewEnabled
+        idleGateEnabled = saved.idleGateEnabled
+        vorLockEnabled = saved.vorLockEnabled
+        blinkLatchEnabled = saved.blinkLatchEnabled
+        perEyeGazeEnabled = saved.perEyeGazeEnabled
+        biteCancelEnabled = saved.biteCancelEnabled
+        showDebugPanel = saved.showDebugPanel
+        micPlosiveEnabled = saved.micPlosiveEnabled
+        mouthGain = saved.mouthGain
+        eyeGain = saved.eyeGain
+        symmetryAssist = SymmetryAssistLevel(rawValue: saved.symmetryRaw) ?? .balanced
+        smoothingLevel = SmoothingLevel(rawValue: saved.smoothingRaw) ?? .medium
+        activePreset = AvatarPreset(rawValue: saved.presetRaw) ?? .balanced
+        calibratedStepsMask = saved.calibratedStepsMask
+
         runtime.captureEngine.onPreviewImage = { [weak self] cgImage in
             Task { @MainActor [weak self] in
                 self?.previewImage = cgImage
@@ -369,6 +604,10 @@ public final class TrackingCoordinator: ObservableObject {
                 guard let self else { return }
                 self.wizardCapturing = false
                 self.hasCustomCalibration = true
+                self.hasGazeCalibration = self.runtime.captureEngine.isProfileGazeCalibrated()
+                self.calibratedStepsMask |= (UInt32(1) << UInt32(completed.rawValue))
+                self.saveSettings()
+                self.applySynthSettings()
                 AudioServicesPlaySystemSound(1114) // Crisp completion chime (eyes-closed friendly!)
                 let nextStep: CalibrationStep?
                 if self.wizardSingleStepMode {
@@ -395,15 +634,64 @@ public final class TrackingCoordinator: ObservableObject {
             }
         }
         hasCustomCalibration = runtime.captureEngine.isProfileCustomCalibrated()
+        hasGazeCalibration = runtime.captureEngine.isProfileGazeCalibrated()
+        runtime.configureDiagHost(targetHost)
+        applyCaptureSettings()
+        applySynthSettings()
+        if micPlosiveEnabled {
+            runtime.setMicRunning(true)
+        }
         runtime.onTelemetrySnapshot = { [weak self] snap in
             Task { @MainActor [weak self] in
                 self?.telemetry = snap
             }
         }
         runtime.start90HzLoop()
+        if autoStartEnabled {
+            toggleTracking(true)
+            toggleUDP(true)
+        }
         Task {
             let audit = await runtime.aneTracker.loadAndAudit()
             self.telemetry.aneAudit = audit
+        }
+    }
+
+    public func isStepCalibrated(_ step: CalibrationStep) -> Bool {
+        (calibratedStepsMask & (UInt32(1) << UInt32(step.rawValue))) != 0
+    }
+
+    public func saveSettings() {
+        let snap = PersistedUISettings(
+            targetHost: targetHost,
+            targetPortText: targetPortText,
+            autoStart: autoStartEnabled,
+            diagUplinkEnabled: diagUplinkEnabled,
+            mirrorHorizontal: mirrorHorizontal,
+            runANEBenchmark: runANEBenchmark,
+            previewEnabled: previewEnabled,
+            idleGateEnabled: idleGateEnabled,
+            vorLockEnabled: vorLockEnabled,
+            blinkLatchEnabled: blinkLatchEnabled,
+            perEyeGazeEnabled: perEyeGazeEnabled,
+            biteCancelEnabled: biteCancelEnabled,
+            showDebugPanel: showDebugPanel,
+            micPlosiveEnabled: micPlosiveEnabled,
+            mouthGain: mouthGain,
+            eyeGain: eyeGain,
+            symmetryRaw: symmetryAssist.rawValue,
+            smoothingRaw: smoothingLevel.rawValue,
+            presetRaw: activePreset.rawValue,
+            calibratedStepsMask: calibratedStepsMask
+        )
+        snap.save()
+    }
+
+    /// Seamlessly resumes Persona camera if the app returns to foreground after sleep or another Full Space app.
+    public func handleForegroundResume() {
+        if trackingEnabled && !telemetry.capture.isRunning {
+            applyCaptureSettings()
+            runtime.captureEngine.start()
         }
     }
 
@@ -427,6 +715,7 @@ public final class TrackingCoordinator: ObservableObject {
         let port = UInt16(targetPortText.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 9095
         let host = targetHost.trimmingCharacters(in: .whitespacesAndNewlines)
         runtime.configureUDP(host: host, port: port, enabled: udpEnabled)
+        saveSettings()
     }
 
     public func toggleUDP(_ enabled: Bool) {
@@ -446,6 +735,7 @@ public final class TrackingCoordinator: ObservableObject {
         if !previewEnabled {
             previewImage = nil
         }
+        saveSettings()
     }
 
     /// Starts a hands-free 2-second centered countdown before capturing neutral so your eyes
@@ -582,7 +872,12 @@ public final class TrackingCoordinator: ObservableObject {
     public func resetAllToDefaults() {
         cancelCalibrationWizard()
         runtime.captureEngine.resetCalibrationToDefaults()
+        PersistedUISettings.clear()
         hasCustomCalibration = false
+        hasGazeCalibration = false
+        calibratedStepsMask = 0
+        autoStartEnabled = false
+        diagUplinkEnabled = true
         mirrorHorizontal = true
         runANEBenchmark = false
         previewEnabled = true
@@ -610,8 +905,11 @@ public final class TrackingCoordinator: ObservableObject {
             blinkLatch: blinkLatchEnabled,
             micPlosive: micPlosiveEnabled,
             perEyeGaze: perEyeGazeEnabled,
-            smoothing: smoothingLevel
+            smoothing: smoothingLevel,
+            diagUplink: diagUplinkEnabled,
+            stepsMask: calibratedStepsMask
         )
+        saveSettings()
     }
 
     public func toggleMicPlosive(_ enabled: Bool) {
